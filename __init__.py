@@ -35,6 +35,7 @@ import binascii
 import inspect
 import json
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -110,6 +111,10 @@ __all__ = ["StickerManagerPlugin"]
 
 # 上传解码前的字节上限提示（真正的 8 MiB 判定在 add 入口）。
 _MAX_BASE64_CHARS = 12 * 1024 * 1024
+# 批量取缩略图（2026-12-03）：一批最多几张、原始字节总预算多少。2.4MiB 原始 ≈ 3.2MB base64，
+# 远低于宿主控制通道单帧约 4.56MiB 的上限；缩略图平均 15KB，一批 64 张通常只用到一半预算。
+PREVIEW_BATCH_MAX = 64
+PREVIEW_BATCH_BYTES = int(2.4 * 1024 * 1024)
 # 直传单块的 base64 尺寸上限：3 MiB 原始恰好多不出 4 MiB 字符；给 JSON 封套留余量，
 # 超过就是故意的帧溢出尝试，在解码前拦下（同预览方向的 4,784,128 字节尺）。
 _UPLOAD_B64_MAX_CHARS = 4 * 1024 * 1024
@@ -192,6 +197,12 @@ class StickerManagerPlugin(NekoPluginBase):
         # 缩略图降级整轮只吼一次（v0.17.2）：一墙 190 张各自降级就是 190 行日志，
         # 而"刷屏"本身就是本轮要修的两件事之一。
         self._thumb_fallback_logged = False
+        # 缩略图后台预热（2026-12-03）：导入后/启动时在一条守护线程里把缺的缩略图做好，
+        # 图墙第一次打开不用现场渲图。`_thumb_warm_again` = 跑的过程中又来了新图，跑完再扫一遍。
+        self._thumb_warm_lock = threading.Lock()
+        self._thumb_warm_thread: threading.Thread | None = None
+        self._thumb_warm_again = False
+        self._thumb_warm_stop = threading.Event()
         self._library = Library(
             self.data_path("library"),
             logger=self.logger,
@@ -244,6 +255,7 @@ class StickerManagerPlugin(NekoPluginBase):
         except Exception:  # noqa: BLE001 - 播种异常只进日志，不拖死启动
             self.logger.warning("sticker_manager official seed leaked", exc_info=True)
             seed_note = "leaked"
+        self._warm_thumbs_soon()  # 缺的缩略图在后台补齐（新装的官方区、之前导入但没打开过的图）
         # v0.17.0：她的分类目录 + 配图意愿都装进常驻面（工具描述），不再只活在一次性注入里。
         await self._reply_completed.maintain()
         self._refresh_send_tool_surface()
@@ -276,8 +288,37 @@ class StickerManagerPlugin(NekoPluginBase):
         self._refresh_send_tool_surface()
         return Ok({"status": "config_updated", "enabled": self._settings.enabled})
 
+    def _warm_thumbs_soon(self) -> None:
+        """排一次缩略图预热；已经在跑就记一笔，跑完再扫一遍。失败只进日志，不打扰调用方。"""
+        if self._thumb_warm_stop.is_set():
+            return
+        with self._thumb_warm_lock:
+            if self._thumb_warm_thread is not None and self._thumb_warm_thread.is_alive():
+                self._thumb_warm_again = True
+                return
+            self._thumb_warm_again = False
+            self._thumb_warm_thread = threading.Thread(
+                target=self._thumb_warm_loop, name="sticker-thumb-warm", daemon=True,
+            )
+            self._thumb_warm_thread.start()
+
+    def _thumb_warm_loop(self) -> None:
+        try:
+            while not self._thumb_warm_stop.is_set():
+                self._library.warm_thumbs(self._thumb_warm_stop)
+                with self._thumb_warm_lock:
+                    if not self._thumb_warm_again:
+                        self._thumb_warm_thread = None
+                        return
+                    self._thumb_warm_again = False
+        except Exception:  # noqa: BLE001 - 预热是锦上添花，坏了面板照样现场取图
+            self.logger.warning("sticker_manager thumb warm-up failed", exc_info=True)
+            with self._thumb_warm_lock:
+                self._thumb_warm_thread = None
+
     @lifecycle(id="shutdown")
     async def on_shutdown(self, **_):
+        self._thumb_warm_stop.set()
         await self._reply_completed.close()
         self._eager_attachment.invalidate(closing=True)
         self._note_deferred_outcomes(self._sender.cancel_pending(settings=self._settings, closing=True))
@@ -486,7 +527,9 @@ class StickerManagerPlugin(NekoPluginBase):
         return Ok({"note": "auto_label", "op": op, "changed": queued, "labeling": labeler.snapshot()})
 
     def _queue_imported(self, since: float) -> int:
-        """导入入口收尾：新进来、还没梗义的图排上识图队列（开关关了就不排）。坏了不许拖累导入。"""
+        """导入入口收尾：新进来、还没梗义的图排上识图队列（开关关了就不排）。坏了不许拖累导入。
+        顺带排一次缩略图预热（新图的缩略图提前做好，图墙打开就有）。"""
+        self._warm_thumbs_soon()
         try:
             return self._auto_label.after_import(since) if self._auto_label.supported() else 0
         except Exception:  # noqa: BLE001
@@ -795,13 +838,17 @@ class StickerManagerPlugin(NekoPluginBase):
                     "type": "string",
                     "description": tr("fields.group_desc", default="什么时候用这一组（≤300字）"),
                 },
+                "zone": {
+                    "type": "string",
+                    "description": tr("fields.zone_of_group", default="分类所在的区 id（留空=激活区优先）"),
+                },
             },
             "required": ["group"],
             "additionalProperties": False,
         },
         llm_result_fields=["note", "group"],
     )
-    async def group_set_desc_entry(self, group: str = "", desc: str = "", **_):
+    async def group_set_desc_entry(self, group: str = "", desc: str = "", zone: str = "", **_):
         name = normalize_group(group)
         if not name:
             return Err(SdkError("group_required"))
@@ -811,12 +858,15 @@ class StickerManagerPlugin(NekoPluginBase):
         loaded = self._library.load()
         if not loaded.ok:
             return Err(SdkError(loaded.code))
-        known = self._library.group_names()
+        zone_id = zone if isinstance(zone, str) else ""
+        if zone_id and zone_id not in self._library.zone_ids():
+            return Err(SdkError("zone_not_found"))
+        known = self._library.group_names(zone_id) if zone_id else self._library.group_names()
         if name not in known:
             # 只能给“在册”的分类写说明。轮 I 之后分类可以先建后用（group_create），
             # 但依旧不认“什么都没见过”的名字：打错一个字不许静默造出一个新分区。
             return Err(SdkError("group_not_found"))
-        ok, error = self._library.set_group_desc(name, text)
+        ok, error = self._library.set_group_desc(name, text, zone_id)
         if not ok:
             return Err(SdkError(error or "group_io_error"))
         return Ok({"note": "group_desc_set", "group": name, "cleared": not text})
@@ -893,6 +943,10 @@ class StickerManagerPlugin(NekoPluginBase):
                     "type": "string",
                     "description": tr("fields.group_name", default="分类名（须已在册：建过分类或有图在用）"),
                 },
+                "zone": {
+                    "type": "string",
+                    "description": tr("fields.zone_of_group", default="分类所在的区 id（留空=激活区优先）"),
+                },
             },
             "required": ["group"],
             "additionalProperties": False,
@@ -902,14 +956,14 @@ class StickerManagerPlugin(NekoPluginBase):
         # 否则一个大分类（几百张）删到一半先被服务端抢断，面板报“操作失败”而盘上已删。
         timeout=120.0,
     )
-    async def group_remove_entry(self, group: str = "", **_):
+    async def group_remove_entry(self, group: str = "", zone: str = "", **_):
         name = normalize_group(group)
         if not name:
             return Err(SdkError("group_required"))
         loaded = self._library.load()
         if not loaded.ok:
             return Err(SdkError(loaded.code))
-        ok, error, removed = self._library.remove_group(name)
+        ok, error, removed = self._library.remove_group(name, zone if isinstance(zone, str) else "")
         if not ok:
             return Err(SdkError(error or "group_io_error"))
         return Ok({"note": "group_removed", "group": name, "removed": removed})
@@ -1663,6 +1717,67 @@ class StickerManagerPlugin(NekoPluginBase):
         return Ok({"note": "library_listed", "count": len(rows), "stickers": rows})
 
     @ui.action(
+        id="preview_batch",
+        label=tr("actions.preview_batch.label", default="Preview batch"),
+        tone="default",
+        refresh_context=False,
+    )
+    @plugin_entry(
+        id="preview_batch",
+        metadata={"agent_auto": False},
+        name=tr("entries.preview_batch.name", default="批量取缩略图"),
+        description=tr(
+            "entries.preview_batch.description",
+            default="面板图墙一次取一批 256px 缩略图（≤64 张，回包约 2.4MiB 封顶），代替一张一次的 preview 调用；"
+            "放不下的回 deferred 让面板下一批再取，缩略图做不出来的回 fallback 让面板改走单张原图",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": tr("fields.preview_ids", default="表情包 id 列表（≤64）"),
+                },
+            },
+            "required": ["ids"],
+            "additionalProperties": False,
+        },
+        timeout=30.0,
+    )
+    async def preview_batch_entry(self, ids: Any = None, **_):
+        # 一墙几百格以前是几百次往返（并发 2，实测每秒约 15 张、每张一行宿主日志）；
+        # 现在一次一批，面板拿到整批后一次性更新，整页只重绘一回。
+        wanted = [i for i in (ids if isinstance(ids, list) else []) if isinstance(i, str) and i][:PREVIEW_BATCH_MAX]
+        stickers: list[Sticker] = []
+        missing: list[str] = []
+        for sticker_id in dict.fromkeys(wanted):
+            sticker = self._library.get(sticker_id)
+            if sticker is None:
+                missing.append(sticker_id)
+            else:
+                stickers.append(sticker)
+        blobs = await asyncio.to_thread(self._library.thumbs_for, stickers) if stickers else {}
+        items: list[dict[str, Any]] = []
+        fallback: list[str] = []
+        deferred: list[str] = []
+        budget = PREVIEW_BATCH_BYTES
+        for sticker in stickers:
+            blob = blobs.get(sticker.id)
+            if not blob:
+                fallback.append(sticker.id)
+                continue
+            if items and len(blob) > budget:
+                deferred.append(sticker.id)
+                continue
+            budget -= len(blob)
+            items.append({"id": sticker.id, "mime": "image/jpeg", "chunk_base64": base64.b64encode(blob).decode("ascii")})
+        if fallback and not self._thumb_fallback_logged:
+            self._thumb_fallback_logged = True
+            self.logger.warning("thumb unavailable; falling back to original bytes (logged once)")
+        return Ok({"note": "preview_batch", "items": items, "missing": missing, "fallback": fallback, "deferred": deferred})
+
+    @ui.action(
         id="preview",
         label=tr("actions.preview.label", default="Preview"),
         tone="default",
@@ -2253,7 +2368,7 @@ class StickerManagerPlugin(NekoPluginBase):
             "required": ["session"],
         },
         llm_result_fields=["note", "imported", "duplicates", "rejected", "failed"],
-        timeout=120.0,
+        timeout=600.0,  # 单包上限 4096 张 / 1GiB：给大包导入留足时间
     )
     async def import_upload_finish_entry(self, session: str = "", tags: str = "", group: str = "", zone: str = "", **_):
         loaded = self._library.load()
@@ -2293,7 +2408,8 @@ class StickerManagerPlugin(NekoPluginBase):
         loaded = self._library.load()
         if not loaded.ok:
             return Err(SdkError(loaded.code))
-        result, error = self._library.export_pack(now=time.time())
+        # 整库打包是成百兆的磁盘 IO：挪到线程里做，别把事件循环（她的对话）卡住。
+        result, error = await asyncio.to_thread(self._library.export_pack, now=time.time())
         if error:
             return Err(SdkError(error))
         return Ok({"note": "pack_exported", **result})
@@ -2337,19 +2453,26 @@ class StickerManagerPlugin(NekoPluginBase):
         lanlan = await self._resolve_lanlan(kwargs)
         stickers = self._library.all()
         group_descs = self._library.group_descs()
-        group_counts: dict[str, int] = {}
+        # v4：分类按区独立，同名分类可以出现在不同区——面板按 (区, 分类名) 各列一行。
+        group_counts: dict[tuple[str, str], int] = {}
         for s in stickers:
             if s.group:
-                group_counts[s.group] = group_counts.get(s.group, 0) + 1
-        groups = [
-            {
-                "name": n,
-                "count": group_counts.get(n, 0),
-                "desc": group_descs.get(n, ""),
-                "zone": self._library.zone_of_group(n) or self._library.active_zone(),
-            }
-            for n in sorted(set(group_counts) | set(group_descs))
-        ]
+                key = (self._library.zone_of_sticker(s), s.group)
+                group_counts[key] = group_counts.get(key, 0) + 1
+        groups = []
+        for zone_row in self._library.zones():
+            zone_id = zone_row["id"]
+            descs = self._library.group_descs(zone_id)
+            names = {name for (zid, name) in group_counts if zid == zone_id} | set(descs)
+            groups.extend(
+                {
+                    "name": n,
+                    "count": group_counts.get((zone_id, n), 0),
+                    "desc": descs.get(n, ""),
+                    "zone": zone_id,
+                }
+                for n in sorted(names)
+            )
         payload: dict[str, Any] = {
             "enabled": settings.enabled,
             # v0.14.0：面板的「配表情积极度」Select 读这一键，写走 set_eagerness 入口。

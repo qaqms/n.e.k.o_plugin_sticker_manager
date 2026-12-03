@@ -15,6 +15,7 @@ import {
   parseBatchTags,
   readAsDataUrl,
   LONG_CALL,
+  PACK_IMPORT_CALL,
   MAX_BATCH_FILES,
   MAX_STICKER_BYTES,
 } from "./shared";
@@ -111,9 +112,9 @@ export function useLibraryModel(surface: Surface) {
     setLibraryNote(t("panel.toast.failed", {
       code: code === "pack_too_many_entries"
         ? t("panel.export.too_many", {
-            defaultValue: "图库超过单包 512 张上限，未生成导出文件。",
+            defaultValue: "图库超过单包 4096 张上限，未生成导出文件。",
           })
-        : code,
+        : t(`panel.error.${code}`, { defaultValue: code }),
       defaultValue: "操作失败：{code}",
     }));
   };
@@ -121,6 +122,18 @@ export function useLibraryModel(surface: Surface) {
     name,
     defaultValue: "（目标区：{name}）",
   });
+  // 套图包落区说明：包自带收藏区时说清进了哪个区、是不是新建的；否则照旧报目标区。
+  const packZoneNote = (fin: any, fallbackName: string) => {
+    const zones: string[] = Array.isArray(fin?.zones) ? fin.zones.map((name: unknown) => String(name)) : [];
+    if (!zones.length) return targetZoneNote(fallbackName);
+    const created = new Set<string>(
+      Array.isArray(fin?.created_zones) ? fin.created_zones.map((name: unknown) => String(name)) : [],
+    );
+    return zones.map((name) => created.has(name)
+      ? t("panel.upload.zone_created", { name, defaultValue: "；已新建收藏区「{name}」并放进去" })
+      : t("panel.upload.zone_existing", { name, defaultValue: "；放进了收藏区「{name}」" }),
+    ).join("");
+  };
   const zoneName = (id: string) =>
     String(zonesList.find((zone) => zone.id === id)?.name || id);
   const reportRefreshFailure = () => {
@@ -354,7 +367,9 @@ export function useLibraryModel(surface: Surface) {
     const targetZone = viewZoneRef.current;
     const targetName = zoneName(targetZone);
     setUploading(true);
-    setLibraryNote(t("panel.upload.starting", { defaultValue: "正在准备上传…" }) + targetZoneNote(targetName));
+    // 套图包可能自带收藏区（如整理好的官方包），落到哪个区要等服务端导完才知道：
+    // 上传途中不预告目标区，完成后按回包如实说。
+    setLibraryNote(t("panel.upload.starting", { defaultValue: "正在准备上传…" }));
     try {
       const start = await callAction(surface, "import_upload_start", {
         name: file.name,
@@ -364,10 +379,19 @@ export function useLibraryModel(surface: Surface) {
       const chunkBytes = Number((start && start.chunk_bytes) || 3145728);
       const total = Math.max(1, Math.ceil(Number(file.size) / chunkBytes));
       let seq = 0;
-      for (let offset = 0; offset < Number(file.size); offset += chunkBytes) {
-        const chunk = await readFileChunk(
-          file.slice(offset, offset + chunkBytes),
-        );
+      const fileSize = Number(file.size);
+      // 流水线：发送第 n 块的同时读第 n+1 块（读盘与往返重叠）；块仍严格按 seq 顺序发出。
+      let nextChunk: Promise<string> | null = fileSize > 0
+        ? readFileChunk(file.slice(0, chunkBytes))
+        : null;
+      for (let offset = 0; offset < fileSize; offset += chunkBytes) {
+        const chunk = await (nextChunk as Promise<string>);
+        const following = offset + chunkBytes;
+        nextChunk = following < fileSize
+          ? readFileChunk(file.slice(following, following + chunkBytes))
+          : null;
+        // 发送失败时预读的那块不再有人等：吞掉它的拒绝，免得刷出未处理的 Promise 错误。
+        nextChunk?.catch(() => undefined);
         await callAction(surface, "import_upload_chunk", {
           session: sid,
           seq,
@@ -379,15 +403,15 @@ export function useLibraryModel(surface: Surface) {
             done: seq,
             total,
             defaultValue: "上传中 {done}/{total}…",
-          }) + targetZoneNote(targetName),
+          }),
         );
       }
-      setLibraryNote(t("panel.upload.importing", { defaultValue: "上传完成，正在导入…" }) + targetZoneNote(targetName));
+      setLibraryNote(t("panel.upload.importing", { defaultValue: "上传完成，正在导入…" }));
       const fin = await callAction(
         surface,
         "import_upload_finish",
         { session: sid, zone: targetZone, group },
-        LONG_CALL,
+        PACK_IMPORT_CALL,
       );
       if (fin) {
         setLastImport({
@@ -405,8 +429,8 @@ export function useLibraryModel(surface: Surface) {
             rejected: fin.rejected ?? 0,
             failed: fin.failed ?? 0,
             defaultValue:
-              "套图包导入完成：收进 {imported}、重复跳过 {duplicates}、拒收（坏图/超限/跨区分类冲突）{rejected}、失败 {failed}",
-          }) + targetZoneNote(targetName),
+              "套图包导入完成：收进 {imported}、重复跳过 {duplicates}、拒收（坏图/超限）{rejected}、失败 {failed}",
+          }) + packZoneNote(fin, targetName),
         );
       }
       await refreshAfterAction();
@@ -427,6 +451,8 @@ export function useLibraryModel(surface: Surface) {
       await callAction(surface, "group_set_desc", {
         group,
         desc,
+        // 分类按区独立（不同区可以同名）：改的是正在看的这个区里的那一个。
+        zone: viewZoneRef.current,
       });
       setLibraryNote(
         t("panel.group.desc_saved", { defaultValue: "分组说明已更新" }),
@@ -510,7 +536,7 @@ export function useLibraryModel(surface: Surface) {
       const result = await callAction(
         surface,
         "group_remove",
-        { group: section.group },
+        { group: section.group, zone: viewZoneRef.current },
         LONG_CALL,
       );
       setLibraryNote(

@@ -5,7 +5,7 @@
 1. 旧库（v1 无 zones 键）load 即宽松迁入默认区，且**当场补写一次盘**；
 2. 区的生命周期：建/改名/说明/激活/拆（连带分类与图，最后一个区不许拆）；
 3. 她只感知激活区——非激活区的分类不进目录、图发不出（连显式 id 也算没找到）；
-4. 分类名全库唯一：跨区同名也回 group_exists（她的世界按名字过活，名字不能有两个家）。
+4. 分类按区独立（v4）：不同区可以有同名分类，各管各的图与说明；同一个区里重名仍回 group_exists。
 """
 
 from __future__ import annotations
@@ -73,9 +73,13 @@ class TestLegacyMigration:
         zones = lib.zones()
         assert len(zones) == 1 and zones[0]["active"] and zones[0]["total"] == 2
         assert lib.zone_of_group("旧组") == lib.active_zone()
-        # 迁移当场补写盘：再读就是带区的形状（写侧版本号随版本涨，这里钉"有区三键"这件事）
+        # 迁移当场补写盘：再读就是带区的形状（v4：分类按区分桶写进 zone_groups）
         saved = json.loads(catalog.read_text(encoding="utf-8"))
-        assert saved["version"] == 3 and saved["zones"] and saved["group_zone"]["旧组"]
+        zone_id = lib.active_zone()
+        assert saved["version"] == 4 and saved["zones"]
+        assert saved["zone_groups"][zone_id] == {"旧组": "旧库的一句话"}
+        # 降级兜底：扁平 groups / group_zone 仍然写着，旧版插件读得动
+        assert saved["groups"] == {"旧组": "旧库的一句话"} and saved["group_zone"]["旧组"] == zone_id
 
     def test_empty_library_gets_default_zone(self, tmp_path, run_async):
         lib = Library(tmp_path)
@@ -174,12 +178,33 @@ class TestInactiveZoneInvisibleToHer:
         hit = run_async(plugin.tool_sticker_send(sticker_id=there.value["id"], **_ctx("K")))
         assert hit["ok"] is True
 
-    def test_cross_zone_category_name_collides(self, tmp_path, run_async):
+    def test_same_category_name_lives_independently_in_two_zones(self, tmp_path, run_async):
         plugin = _plugin(tmp_path)
-        assert run_async(plugin.group_create_entry(group="晚安")).is_ok()
+        assert plugin._library.load().ok
+        home = plugin._library.active_zone()
+        assert run_async(plugin.group_create_entry(group="晚安", desc="这边的晚安")).is_ok()
+        assert str(run_async(plugin.group_create_entry(group="晚安")).error) == "group_exists"  # 同区仍唯一
         created = run_async(plugin.zone_create_entry(zone="第二个区"))
         other = created.value["zone_id"]
-        assert str(run_async(plugin.group_create_entry(group="晚安", zone=other)).error) == "group_exists"
+        assert run_async(plugin.group_create_entry(group="晚安", desc="那边的晚安", zone=other)).is_ok()
+        here = run_async(_add(plugin, desc="这边图", group="晚安", zone=home))
+        there = run_async(_add(plugin, desc="那边图", group="晚安", zone=other))
+        assert here.is_ok() and there.is_ok()
+        payload = run_async(plugin.dashboard_context(**_ctx("K")))
+        rows = {(g["zone"], g["name"]): g for g in payload["groups"]}
+        assert rows[(home, "晚安")]["desc"] == "这边的晚安" and rows[(home, "晚安")]["count"] == 1
+        assert rows[(other, "晚安")]["desc"] == "那边的晚安" and rows[(other, "晚安")]["count"] == 1
+        # 她只看激活区：目录里只有这边那张，说明也是这边的
+        catalog = run_async(plugin.tool_sticker_list())
+        assert "这边图" in catalog["catalog"] and "那边图" not in catalog["catalog"]
+        # 改说明、删分类都只动指定区那一个
+        assert run_async(plugin.group_set_desc_entry(group="晚安", desc="改过", zone=other)).is_ok()
+        assert plugin._library.group_descs(home)["晚安"] == "这边的晚安"
+        gone = run_async(plugin.group_remove_entry(group="晚安", zone=other))
+        assert gone.is_ok() and gone.value["removed"] == 1
+        assert plugin._library.get(here.value["id"]) is not None
+        assert plugin._library.get(there.value["id"]) is None
+        assert "晚安" in plugin._library.group_names(home) and "晚安" not in plugin._library.group_names(other)
 
     def test_ungrouped_sticker_lands_in_viewed_zone(self, tmp_path, run_async):
         plugin = _plugin(tmp_path)

@@ -70,7 +70,9 @@ export function ImportPage(props: {
               </label>
             </div>
             <p className="sticker-muted">
-              {t("panel.import.target_hint", { defaultValue: "默认是你在图库里正在看的区。" })}
+              {t("panel.import.target_hint", {
+                defaultValue: "默认是你在图库里正在看的区。自带收藏区的套图包（比如整理好的官方包）会放进它自己的区，没有就自动新建，不会混进这里。",
+              })}
             </p>
           </div>
         </li>
@@ -99,7 +101,7 @@ export function ImportPage(props: {
               </strong>
               <span className="sticker-muted">
                 {t("panel.import.drop_hint", {
-                  defaultValue: "支持 PNG、JPG、GIF、WebP，一次最多 64 张；zip 套图包需单独导入。重复的图会自动跳过。",
+                  defaultValue: "支持 PNG、JPG、GIF、WebP，一次最多 64 张；zip 套图包一次拖一个，最多 4096 张、1GiB。重复的图会自动跳过。",
                 })}
               </span>
             </div>

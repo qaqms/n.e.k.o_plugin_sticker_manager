@@ -108,12 +108,12 @@ def test_catalog_failure_rolls_back_assets_labels_and_groups_then_retries(tmp_pa
     lib, sticker, old = _seed(tmp_path)
     before_disk = lib.catalog_path.read_bytes()
     groups = lib.group_descs()
-    group_zone = dict(lib._group_zone)
+    zone_groups = {zone: dict(bucket) for zone, bucket in lib._groups.items()}
     path, new = _upgrade(tmp_path, old)
     real_save = lib.save
     monkeypatch.setattr(lib, "save", lambda: LibraryResult.failure("failed"))
     assert lib.refresh_official_labels(path)["status"] == "io"
-    assert lib.get(sticker.id) == sticker and lib.group_descs() == groups and lib._group_zone == group_zone
+    assert lib.get(sticker.id) == sticker and lib.group_descs() == groups and lib._groups == zone_groups
     assert lib.official_pack_version() == 1 and lib.catalog_path.read_bytes() == before_disk
     assert lib.image_path(sticker).read_bytes() == old
     assert set(lib.stickers_dir.iterdir()) == {lib.image_path(sticker)}

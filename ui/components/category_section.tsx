@@ -9,6 +9,8 @@ export function CategorySection(props: {
   key?: string;
   surface: Surface;
   section: Section;
+  // 这一轮最多画几格（图墙分批渲染）；不给 = 全画。标题上的张数仍按整个分区算。
+  limit?: number;
   selected: string[];
   selecting?: boolean;
   activeId?: string;
@@ -31,6 +33,7 @@ export function CategorySection(props: {
   const section = props.section;
   const editingDesc = section.editable && props.descEditing === section.group;
   const drop = useFileDrop((files) => props.onDropFiles?.(files), !!props.disabled || props.collectBusy);
+  const selectedSet = new Set(props.selected);
   return (
     <section className={`sticker-category${drop.dragging ? " is-file-dragging" : ""}`} {...drop.handlers}>
       <div className="sticker-category-header">
@@ -94,12 +97,12 @@ export function CategorySection(props: {
         <Text>{t("panel.category.empty", { defaultValue: "暂无表情包" })}</Text>
       ) : null}
       <div className="sticker-grid">
-        {section.rows.map((row) => (
+        {(props.limit === undefined ? section.rows : section.rows.slice(0, props.limit)).map((row) => (
           <StickerTile
             key={row.id}
             row={row}
             surface={props.surface}
-            selected={props.selected.indexOf(row.id) >= 0}
+            selected={selectedSet.has(row.id)}
             selecting={props.selecting}
             active={props.activeId === row.id}
             disabled={props.disabled}

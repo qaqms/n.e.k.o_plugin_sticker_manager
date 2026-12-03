@@ -9,6 +9,7 @@
 // 只用具名导出；门面永远写成 `props.xxx.api` / `surface.api` 的成员访问形态，
 // 绝不把它赋给别的标识符（检查器是文本级的，见 DESIGN.md 陷阱 7）。
 
+import { useRef } from "@neko/plugin-ui"
 import type { PluginSurfaceProps } from "@neko/plugin-ui"
 
 export type Translate = (key: string, params?: Record<string, unknown>) => string
@@ -271,6 +272,8 @@ export const MAX_STICKER_BYTES = 8 * 1024 * 1024;
 // 长任务（导入/导出/套图包收尾）服务端 timeout=120s，但宿主桥接客户端默认只等 30s
 //（runtime.js 实测）——不对齐的话大包导入服务端在继续、面板先报假失败。这些调用显式传 opts。
 export const LONG_CALL = { timeoutMs: 120000 };
+// 套图包导入收尾（单包可到 4096 张 / 1GiB）：与服务端 import_upload_finish 的 600s 对齐。
+export const PACK_IMPORT_CALL = { timeoutMs: 600000 };
 
 export function parseBatchTags(value: unknown): string[] {
   const parts = typeof value === "string" ? value.split(/[,，、]/) : Array.isArray(value) ? value : [];
@@ -422,4 +425,17 @@ export function buildSections(
     });
   }
   return sections;
+}
+
+// 按依赖缓存一个算出来的值（只靠 useRef，不依赖宿主是否提供 useMemo）。
+// 宿主运行时每次 setState 都整页重绘：图墙几百张图的分组若每次重算，缩略图陆续到达时就会一卡一卡。
+export function useStableMemo<T>(compute: () => T, deps: unknown[]): T {
+  const box = useRef<{ deps: unknown[] | null; value: T | undefined }>({ deps: null, value: undefined });
+  const previous = box.current.deps;
+  const changed = !previous || previous.length !== deps.length ||
+    deps.some((dep, index) => !Object.is(dep, previous[index]));
+  if (changed) {
+    box.current = { deps: deps.slice(), value: compute() };
+  }
+  return box.current.value as T;
 }

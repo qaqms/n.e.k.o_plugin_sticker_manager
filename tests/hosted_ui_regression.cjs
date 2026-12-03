@@ -120,6 +120,8 @@ function environment(options = {}) {
     document,
     setInterval,
     clearInterval,
+    setTimeout,
+    clearTimeout,
     FileReader: class {
       readAsDataURL() {
         this.result = "data:application/octet-stream;base64,cHJldmlldw==";
@@ -1245,4 +1247,66 @@ test("batch model rejects empty tag edits while allowing valid edits and empty-c
   await model.runBatch({ group: "", tags_remove: "" });
   assert.equal(calls[1].args.group, "");
   assert.equal("tags_remove" in calls[1].args, false);
+});
+
+test("grid thumbnails are fetched in batches, with deferred and fallback items handled", async () => {
+  const calls = [];
+  const env = environment({ realPreview: true });
+  const { useStickerPreview } = env.load("ui/preview.ts");
+  const thumb = (id) => ({ id, mime: "image/jpeg", chunk_base64: Buffer.from(id).toString("base64") });
+  const props = surface(async (action, args) => {
+    calls.push({ action, args });
+    if (action === "preview_batch" && calls.filter((c) => c.action === "preview_batch").length === 1) {
+      return { result: { items: [thumb("a"), thumb("b"), thumb("c")], missing: [], fallback: ["e"], deferred: ["d"] } };
+    }
+    if (action === "preview_batch") {
+      return { result: { items: args.ids.map(thumb), missing: [], fallback: [], deferred: [] } };
+    }
+    return { result: { mime: "image/png", chunk_base64: "b3JpZw==", done: true } };
+  });
+  const runners = ["a", "b", "c", "d", "e"].map((id) => {
+    const runner = env.runner(() => useStickerPreview(props, id, false, "thumb"));
+    runner.render();
+    return runner;
+  });
+  const settle = async () => {
+    for (let round = 0; round < 6; round++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  };
+  await settle();
+  const batches = calls.filter((c) => c.action === "preview_batch");
+  assert.deepEqual(Array.from(batches[0].args.ids), ["a", "b", "c", "d", "e"]);
+  assert.deepEqual(Array.from(batches[1].args.ids), ["d"]);
+  const singles = calls.filter((c) => c.action === "preview");
+  assert.deepEqual(singles.map((c) => [c.args.id, c.args.kind]), [["e", "thumb"]]);
+  const values = runners.map((runner) => runner.render().preview);
+  assert.equal(values[0], `data:image/jpeg;base64,${Buffer.from("a").toString("base64")}`);
+  assert.equal(values[3], `data:image/jpeg;base64,${Buffer.from("d").toString("base64")}`);
+  assert.equal(values[4], "data:image/png;base64,b3JpZw==");
+  runners.forEach((runner) => runner.unmount());
+});
+
+test("the library grid renders tiles in pages and grows on demand", () => {
+  const env = environment();
+  const Panel = env.load("ui/panel.tsx").default;
+  const props = surface();
+  props.state.stickers = Array.from({ length: 300 }, (_, index) => ({
+    id: `p${index}`, zone: "z1", group: "g1", desc: `图 ${index}`,
+  }));
+  props.state.groups = [{ name: "g1", zone: "z1", count: 300 }];
+  const runner = env.runner(() => Panel(props));
+  let node = runner.render();
+  walk(node, (item) => item.type.name === "SegmentedControl")[0].props.onChange("library");
+  node = runner.render();
+  const section = () => walk(node, (item) => item.type.name === "CategorySection")[0];
+  assert.equal(section().props.limit, 120);
+  assert.equal(section().props.section.rows.length, 300);
+  button(node, "显示更多（还有 180 张）").props.onClick();
+  node = runner.render();
+  assert.equal(section().props.limit, 240);
+  button(node, "显示更多（还有 60 张）").props.onClick();
+  node = runner.render();
+  assert.equal(section().props.limit, 300);
+  assert.equal(walk(node, (item) => item.type.name === "Button" && text(item).startsWith("显示更多")).length, 0);
 });

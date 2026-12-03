@@ -13,6 +13,11 @@
 // 并发 2 —— 排在后面的格子等过 30s 就是"加载图片超时"，每张一行 SDK 的 TRIGGER 日志
 // 就是"日志刷屏"（当天 363 行里 313 行是 preview）。同一根因的两面，一起修。
 // 代价（主人拍板接受）：动图在格子里只显示第一帧。
+//
+// 2026-12-03 批量取缩略图：一张一次的 preview 实测每秒只拉得到约 15 张（并发 2），七百张的区要拉 45 秒；
+// 更要命的是宿主的面板运行时没有局部重绘，每到一张图（每次 setState）都把整页从根上重新比对一遍——
+// 每秒十几次整页重绘，点页面就卡。现在墙上格子的请求先攒一拍（同一帧里进视口的一起），
+// 走 preview_batch 一次拉几十张，结果在同一个同步段里分发给各格子，整批只触发一次重绘。
 
 import { useEffect, useRef, useState } from "@neko/plugin-ui";
 import { callAction } from "./shared";
@@ -81,6 +86,33 @@ function requestPreview(
   }
   const request: PreviewRequest = { listeners: new Set([complete]) };
   previewRequests.set(key, request);
+  if (kind === "thumb" && !priority) {
+    thumbPending.set(id, request);
+    if (thumbPending.size >= THUMB_BATCH_MAX) {
+      if (thumbFlushTimer !== null) {
+        clearTimeout(thumbFlushTimer);
+        thumbFlushTimer = null;
+      }
+      flushThumbBatch(surface);
+    } else {
+      scheduleThumbFlush(surface);
+    }
+  } else {
+    fetchSingle(surface, id, kind, request, priority);
+  }
+  return () => {
+    request.listeners.delete(complete);
+  };
+}
+
+function fetchSingle(
+  surface: Surface,
+  id: string,
+  kind: string,
+  request: PreviewRequest,
+  priority: boolean,
+) {
+  const key = cacheKey(kind, id);
   queuePreview(async () => {
     if (request.listeners.size === 0) {
       previewRequests.delete(key);
@@ -109,13 +141,90 @@ function requestPreview(
     } catch {
       dataUrl = "";
     }
-    previewCache[key] = dataUrl;
-    previewRequests.delete(key);
-    request.listeners.forEach((listener) => listener(dataUrl));
+    deliver(key, request, dataUrl);
   }, priority);
-  return () => {
-    request.listeners.delete(complete);
-  };
+}
+
+// —— 缩略图批量通道 ——
+// 等待中的缩略图请求：id -> 这一格的请求（监听者为空 = 格子已卸载/滚走，取前跳过）。
+const THUMB_BATCH_MAX = 48;
+const THUMB_BATCH_DELAY_MS = 16;
+const thumbPending = new Map<string, PreviewRequest>();
+let thumbFlushTimer: any = null;
+
+function deliver(key: string, request: PreviewRequest, dataUrl: string) {
+  previewCache[key] = dataUrl;
+  previewRequests.delete(key);
+  request.listeners.forEach((listener) => listener(dataUrl));
+}
+
+function scheduleThumbFlush(surface: Surface) {
+  if (thumbFlushTimer !== null) return;
+  thumbFlushTimer = setTimeout(() => {
+    thumbFlushTimer = null;
+    flushThumbBatch(surface);
+  }, THUMB_BATCH_DELAY_MS);
+}
+
+function flushThumbBatch(surface: Surface) {
+  // 取一批还有人等着的；没人等的直接丢（下次滚回来会重新排）。
+  const batch: Array<[string, PreviewRequest]> = [];
+  for (const [id, request] of Array.from(thumbPending.entries())) {
+    thumbPending.delete(id);
+    if (request.listeners.size === 0) {
+      previewRequests.delete(cacheKey("thumb", id));
+      continue;
+    }
+    batch.push([id, request]);
+    if (batch.length >= THUMB_BATCH_MAX) break;
+  }
+  if (thumbPending.size) scheduleThumbFlush(surface);
+  if (!batch.length) return;
+  queuePreview(async () => {
+    const live = batch.filter(([, request]) => request.listeners.size > 0);
+    batch.forEach(([id, request]) => {
+      if (request.listeners.size === 0) previewRequests.delete(cacheKey("thumb", id));
+    });
+    if (!live.length) return;
+    let result: any = null;
+    try {
+      result = await callAction(surface, "preview_batch", { ids: live.map(([id]) => id) });
+    } catch {
+      result = null;
+    }
+    const byId = new Map(live);
+    const leftovers: string[] = [];
+    if (result && Array.isArray(result.items)) {
+      // 同一个同步段里分发：几十个格子的 setState 合并成一次整页重绘。
+      result.items.forEach((item: any) => {
+        const id = String(item?.id || "");
+        const request = byId.get(id);
+        if (!request) return;
+        byId.delete(id);
+        deliver(cacheKey("thumb", id), request, `data:${String(item.mime || "image/jpeg")};base64,${String(item.chunk_base64 || "")}`);
+      });
+      (Array.isArray(result.missing) ? result.missing : []).forEach((id: any) => {
+        const request = byId.get(String(id));
+        if (!request) return;
+        byId.delete(String(id));
+        deliver(cacheKey("thumb", String(id)), request, "");
+      });
+      // 放不下这一包的：重新排进下一批。
+      (Array.isArray(result.deferred) ? result.deferred : []).forEach((id: any) => {
+        const request = byId.get(String(id));
+        if (!request) return;
+        byId.delete(String(id));
+        thumbPending.set(String(id), request);
+      });
+      if (thumbPending.size) scheduleThumbFlush(surface);
+    }
+    // 做不出缩略图的（fallback）、或整批调用失败的：退回老的单张通道（服务端会回原图分段）。
+    byId.forEach((_request, id) => leftovers.push(id));
+    leftovers.forEach((id) => {
+      const request = byId.get(id);
+      if (request) fetchSingle(surface, id, "thumb", request, false);
+    });
+  });
 }
 
 const tileHandlers: Map<any, () => void> = new Map();

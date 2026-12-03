@@ -389,8 +389,10 @@ class TestManifestV3Groups:
         zip_bytes = open(packed.value["file"], "rb").read()
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-        assert manifest["version"] == 3
-        assert manifest["groups"] == [{"name": "猫猫日常", "desc": "被夸时用"}]
+        # v4：整库导出带区名，分类说明按区携带（导回去按区名还原；两边默认区同名，所以落回同一个区）。
+        assert manifest["version"] == 4
+        assert manifest["groups"] == [{"name": "猫猫日常", "desc": "被夸时用", "zone": "自制区"}]
+        assert all(entry["zone"] == "自制区" for entry in manifest["stickers"])
 
         dst_root = tmp_path / "dst"
         dst = _plugin(dst_root)

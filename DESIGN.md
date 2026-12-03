@@ -301,8 +301,10 @@ owner-edit protection. See `docs/intent-selection.md` for details and limits.
   详情进入及返回恢复键盘焦点。后端入口/配置/错误码零变化
 - **区（v0.11.0 J-1，分类的上层）**：三层「区→分类→图」。区是显式对象（`catalog.json` 顶层
   `zones:[{id,name,desc}]` + `active_zone` + `group_zone`，schema v2；旧库 load 即迁入默认区「自制区」并补写一次盘）；
-  区用**内部 id** 引用所以改名白送（`zone_rename`）。分类名**全库唯一（跨区也算）**——她按名字选图，
-  一个名字不能有两个家。**她只感知激活区**：`sticker_list`/`sticker_send`（含显式 id）/query 检索/
+  区用**内部 id** 引用所以改名白送（`zone_rename`）。~~分类名全库唯一~~ → **v4（2026-12-03）起分类按区独立**：
+  `zone_groups:{区id:{分类:说明}}`，同名分类可分住不同区，图住哪区只看条目 `zone`；她只看激活区，目录与候选都从
+  激活区的图算，所以不会串区。旧库（groups+group_zone）load 时迁移并写降级用的扁平键。套图包 manifest v4 可声明区
+  （顶层 `zone` / 条目 `zone`），导入按区名落区、没有就建；官方播种 `honor_pack_zones=False` 强制进官方区。**她只感知激活区**：`sticker_list`/`sticker_send`（含显式 id）/query 检索/
   awareness 全走 `Library.active_pool()`，非激活区对她整体隐形（陷阱 23）；主人可浏览任意区，
   所有写入（建类/收图/导入）落正在看的区。拆区=连带拆全部分类与图（`zone_remove`，服务端 120s 与
   `LONG_CALL` 同尺；最后一个区不许拆），面板确认摊 zone.total + **3 秒防误删闸**（纯前端，
@@ -447,8 +449,8 @@ owner-edit protection. See `docs/intent-selection.md` for details and limits.
 23. **她只感知激活区，这是一把尺不是两把**（v0.11.0 J-1）：目录/发图/检索/awareness
     全部只能从 `Library.active_pool()` 拿图——**新入口碰她的可选面时必须走这把尺**，
     别在调用点各自 `all()` 再手写区过滤（漏一处就是“她发出了看不见的图”）。
-    另两条同族边界：① 分类名全库唯一（`group_exists` 跨区也算）——区只限**可见性**，
-    不限名；② 区的生死不进配置：`zones` 是库数据（catalog.json），改它不碰三处同源；
+    另两条同族边界：① 分类按区独立（v4 起；此前是全库唯一）——`group_exists` 只在同一区内判，
+    改说明/删分类的入口带 `zone`（不带时激活区优先）；② 区的生死不进配置：`zones` 是库数据（catalog.json），改它不碰三处同源；
     默认区名「自制区」也是数据不是文案，不走 i18n。
     面板侧的镜像尺：主人可看任意区（viewZone），但写入落当前区——两把尺分开，别“顺手统一”。
 

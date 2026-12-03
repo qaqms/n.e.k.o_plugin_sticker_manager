@@ -29,8 +29,11 @@ import { OverviewPage } from "./components/overview";
 import { ZoneBar } from "./components/zone_bar";
 import { useLibraryModel } from "./library_model";
 import { useFileDrop } from "./file_drop";
-import { buildSections, callAction, extractCode, needsDescription, selectionHealth } from "./shared";
+import { buildSections, callAction, extractCode, needsDescription, selectionHealth, useStableMemo } from "./shared";
 import type { Surface } from "./shared";
+
+// 图墙每批画多少格（宽屏一屏约 40–60 格，留两三屏的余量）。
+const TILE_PAGE = 120;
 
 // 面板宽到能并排放下目录、网格和详情时，详情才摆到旁边。
 const SIDE_DETAIL_MIN_WIDTH = 960;
@@ -163,6 +166,7 @@ const PANEL_STYLES = `
 .sticker-category-desc { margin:0; font-size:13px; line-height:1.6; color:var(--muted); padding-left:8px; border-left:2px solid var(--border); overflow-wrap:anywhere; }
 .sticker-category-desc.is-empty { font-style:italic; }
 .sticker-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,112px),1fr)); gap:8px; min-width:0; }
+.sticker-more { display:flex; justify-content:center; padding:12px 0 4px; }
 .sticker-grid > * { width:100%; max-width:176px; min-width:0; }
 .sticker-tile { transition:border-color 120ms ease,background 120ms ease; }
 .sticker-tile:hover { border-color:var(--primary) !important; }
@@ -270,6 +274,10 @@ export default function Panel(props: Surface) {
   const wide = lastWidthRef.current >= SIDE_DETAIL_MIN_WIDTH;
   const [viewTab, setViewTab] = useState("overview");
   const [categoryFilter, setCategoryFilter] = useState("");
+  // 图墙分批渲染（2026-12-03）：宿主运行时每次 setState 都整页重新比对，格子越多每次越慢——
+  // 先画前 TILE_PAGE 张，滚到底部再接着画；切区/换筛选/改搜索词从头来。
+  const [tileLimit, setTileLimit] = useState(TILE_PAGE);
+  const moreRef = useRef<any>(null);
   const pendingFilterRef = useRef<string | null>(null);
   const [selecting, setSelecting] = useState(false);
   const [switchBusy, setSwitchBusy] = useState(false);
@@ -289,8 +297,12 @@ export default function Panel(props: Surface) {
   const view = lib.view;
   const term = lib.query.trim().toLowerCase();
   const sectionValue = (group: string) => `group:${group}`;
-  const allSections = buildSections(stickers, groups, "", t, view);
-  const matchingSections = buildSections(stickers, groups, term, t, view);
+  // 分区计算按数据缓存：缩略图陆续到达引起的整页重绘不再每次把几百张图重新分一遍组。
+  const allSections = useStableMemo(() => buildSections(stickers, groups, "", t, view), [stickers, groups, view]);
+  const matchingSections = useStableMemo(
+    () => (term ? buildSections(stickers, groups, term, t, view) : allSections),
+    [stickers, groups, term, view, allSections],
+  );
   const missingRows = (rows: typeof stickers) => rows.filter((row) => !row.disabled && needsDescription(row));
   const failedRows = (rows: typeof stickers) => rows.filter((row) => row.label_state === "failed");
   const sections = categoryFilter === MISSING_FILTER || categoryFilter === FAILED_FILTER
@@ -304,6 +316,15 @@ export default function Panel(props: Surface) {
       ? matchingSections.filter((section) => sectionValue(section.group) === categoryFilter)
       : matchingSections;
   const visibleIds = sections.flatMap((section) => section.rows.map((row) => row.id));
+  // 每个分区这一轮画几张：按顺序分 tileLimit 的额度，额度用完的分区先不画（空分类在额度内照常显示）。
+  let tileBudget = tileLimit;
+  const sectionLimits = sections.map((section, index) => {
+    const show = index === 0 || tileBudget > 0;
+    const limit = Math.max(0, Math.min(section.rows.length, tileBudget));
+    tileBudget -= limit;
+    return show ? limit : -1;
+  });
+  const hiddenTiles = Math.max(0, visibleIds.length - tileLimit);
   const matchingIds = matchingSections.flatMap((section) => section.rows.map((row) => row.id));
   const hiddenSelected = lib.selected.filter((id) => visibleIds.indexOf(id) < 0).length;
   const zoneRows = stickers.filter((row) => String(row.zone || "") === view);
@@ -331,6 +352,23 @@ export default function Panel(props: Surface) {
   useEffect(() => {
     if (lib.focus && !focusRow) lib.closeFocus();
   }, [lib.focus, focusRow]);
+  useEffect(() => {
+    setTileLimit(TILE_PAGE);
+  }, [view, categoryFilter, term, viewTab]);
+  // 底部哨兵滚进视口（提前 600px）就再画一批；每次额度变了重新观察，仍在视口里会立刻再触发一次。
+  useEffect(() => {
+    const Ctor: any = (globalThis as any).IntersectionObserver;
+    const el = moreRef.current;
+    if (!Ctor || !el || hiddenTiles <= 0) return undefined;
+    const observer = new Ctor((entries: any[]) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
+        setTileLimit((current: number) => current + TILE_PAGE);
+      }
+    }, { rootMargin: "600px 0px" });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [tileLimit, hiddenTiles > 0, view, categoryFilter, term, viewTab]);
   // 识图进行中每 2 秒刷新一次进度；面板藏起来或别的操作在跑时跳过这一拍，空闲时不轮询。
   useEffect(() => {
     if (labelStatus !== "running") return;
@@ -613,11 +651,12 @@ export default function Panel(props: Surface) {
                       </Button>
                     ) : null}
                   </Stack>
-                ) : sections.map((section) => (
+                ) : sections.map((section, index) => sectionLimits[index] < 0 ? null : (
                   <CategorySection
                     key={section.key}
                     surface={props}
                     section={section}
+                    limit={sectionLimits[index]}
                     selected={lib.selected}
                     selecting={selecting}
                     activeId={sideDetail ? lib.focus : ""}
@@ -640,6 +679,16 @@ export default function Panel(props: Surface) {
                     onRemoveCategory={() => { lib.removeCategory(section); }}
                   />
                 ))}
+                {hiddenTiles > 0 ? (
+                  <div ref={moreRef} className="sticker-more">
+                    <Button onClick={() => setTileLimit((current: number) => current + TILE_PAGE)}>
+                      {t("panel.library.show_more", {
+                        count: hiddenTiles,
+                        defaultValue: "显示更多（还有 {count} 张）",
+                      })}
+                    </Button>
+                  </div>
+                ) : null}
               </div>
               {sideDetail && focusRow ? (
                 <aside className="sticker-detail-col">

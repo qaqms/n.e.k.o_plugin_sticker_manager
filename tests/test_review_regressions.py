@@ -144,21 +144,26 @@ def test_oversize_manifest_counts_every_rejected_image_and_keeps_inbox_source(tm
     assert source.is_file()
 
 
-def test_export_refuses_to_create_an_unimportable_oversize_pack(tmp_path):
+def test_export_refuses_to_create_an_unimportable_oversize_pack(tmp_path, monkeypatch):
+    # 上限已放到 4096：逐张 add 四千多张只为测“超限拒导”太慢，这里把导出侧的上限压小，
+    # 测的仍是同一条分支（导出用的正是 services.library 里这个名字）。
+    limit = 24
+    monkeypatch.setattr("sticker_manager.services.library.PACK_MAX_ENTRIES", limit)
     library = _library(tmp_path / "library")
-    for index in range(PACK_MAX_ENTRIES + 1):
+    for index in range(limit + 1):
         sticker, error = library.add(data=PNG_BYTES + str(index).encode(), desc=str(index), tags=[])
         assert sticker is not None and not error
     result, error = library.export_pack()
     assert result == {} and error == "pack_too_many_entries"
     assert not list(library.exports_dir.glob("*.zip"))
-    assert library.count() == PACK_MAX_ENTRIES + 1
+    assert library.count() == limit + 1
 
 
 @pytest.mark.parametrize("implicit", [False, True])
-def test_cross_zone_category_conflict_is_rejected_without_changing_either_zone(
+def test_same_category_name_in_another_zone_imports_without_touching_the_original(
     tmp_path, implicit,
 ):
+    # v4（2026-12-03）：分类按区独立。以前跨区同名整包拒收，现在照常收进目标区，原区一字不动。
     library = _library(tmp_path / "library")
     original_zone = library.active_zone()
     if implicit:
@@ -170,14 +175,15 @@ def test_cross_zone_category_conflict_is_rejected_without_changing_either_zone(
     source = _pack(library.inbox_dir / "conflict.zip", group="happy")
     before = library.count()
     summary = library.ingest_inbox(tags=[], zone=target_zone)
-    assert summary == {"imported": 0, "duplicates": 0, "rejected": 1, "failed": 0}
-    assert library.count() == before
-    assert next(zone["total"] for zone in library.zones() if zone["id"] == target_zone) == 0
-    assert source.is_file()
+    assert summary == {"imported": 1, "duplicates": 0, "rejected": 0, "failed": 0}
+    assert library.count() == before + 1
+    assert next(zone["total"] for zone in library.zones() if zone["id"] == target_zone) == 1
+    assert not source.exists()  # 整包收下 → 收件箱源包按纪律删掉
     assert library.active_zone() == original_zone
+    assert "happy" in library.group_names(target_zone) and "happy" in library.group_names(original_zone)
     if not implicit:
-        assert library.group_descs()["happy"] == "original description"
-        assert library.zone_of_group("happy") == original_zone
+        assert library.group_descs(original_zone)["happy"] == "original description"
+        assert library.zone_of_group("happy") == original_zone  # 激活区优先
 
 
 def test_cross_zone_conflict_does_not_reject_content_already_in_library(tmp_path):

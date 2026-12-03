@@ -12,9 +12,11 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import wraps
@@ -47,6 +49,8 @@ from ..core.pack import (
     build_manifest,
     parse_manifest,
     parse_manifest_groups,
+    parse_manifest_zone_groups,
+    parse_manifest_zones,
     parse_pack_version,
     safe_member_name,
 )
@@ -60,7 +64,10 @@ from .pack_io import ManifestLimitError, read_pack_manifest
 # v3（v0.13.0 J-3）：顶层新增 `official_pack_version`（已应用的官方包内容版本），
 # 条目新增 `owner_edited`（主人改过文本的位）。两键都是**纯插入**：缺席即 0/False，
 # 旧库读得动、盘形不变；写侧从此按 v3 写。
-CATALOG_VERSION = 3
+# v4（2026-12-03）：分类按区独立——顶层 `zone_groups` = {区 id: {分类名: 说明}}，同名分类可在不同区并存；
+# 图住哪个区只看条目自己的 `zone`。读到没有 zone_groups 的旧库时按 groups + group_zone 迁移并当场写盘；
+# 写侧仍顺带写一份扁平的 groups / group_zone（同名取 tab 序第一个区），降级回旧版插件不至于丢分类说明。
+CATALOG_VERSION = 4
 CATALOG_FILENAME = "catalog.json"
 USAGE_FILENAME = "usage.json"
 STICKER_DIRNAME = "stickers"
@@ -80,6 +87,10 @@ UPLOADS_DIRNAME = "uploads"
 # 导出物（v0.2.0）：套图 zip 落这里。面板拿不到文件句柄（iframe），
 # 只能显示路径让主人自己取——与 inbox 是一对镜像（进/出都走文件系统）。
 EXPORTS_DIRNAME = "exports"
+# 批量导入时每攒多少张写一次 catalog（兼顾崩溃损失面与写盘次数：4096 张 ≈ 20 次全量写）。
+PACK_COMMIT_EVERY = 200
+# 开上传会话前要求的磁盘余量倍数：暂存 zip 本体 + 解出的图片 ≈ 2 倍，再留一点余量。
+UPLOAD_FREE_SPACE_FACTOR = 2.2
 
 # 稳定错误码（面板与模型各自翻译/理解，见 DESIGN.md 的错误码契约）
 ERR_IO = "library_io_error"
@@ -130,13 +141,13 @@ class Library:
         self._logger = logger
         self._on_saved = on_saved
         self._stickers: dict[str, Sticker] = {}
-        # 分组说明（轮 F：“分类=描述”挂在组上，不挂在图上）；catalog.json 顶层 groups。
-        self._groups: dict[str, str] = {}
-        # 区（v0.11.0 J-1）：`_zones` 按插入序就是面板 tab 序；`_group_zone` 是分类→区的归属；
+        # 分组说明（轮 F：“分类=描述”挂在组上，不挂在图上）。v4 起按区分桶：{区 id: {分类名: 说明}}，
+        # 同名分类可以分住不同区；catalog.json 顶层 zone_groups。
+        self._groups: dict[str, dict[str, str]] = {}
+        # 区（v0.11.0 J-1）：`_zones` 按插入序就是面板 tab 序；
         # `_active_zone` 是她看世界的唯一窗口（非激活区的分类/图对她整体隐形，陷阱 21 的推广版）。
         # meta 值形如 {name, desc, builtin?}（J-2 起 builtin 为真才写，旧库形状不变）。
         self._zones: dict[str, dict[str, Any]] = {}
-        self._group_zone: dict[str, str] = {}
         self._active_zone: str = ""
         # 官方播种台账（J-2 P2A，拍板 P3：只播一次 + 恢复按钮）：catalog 顶层 `official_seeded`。
         self._official_seeded = False
@@ -150,6 +161,22 @@ class Library:
         # 会话变更与文件写入共用图库锁；进程重启 = 会话作废，
         # 重选文件即可——断点续传不值得为这种短生命周期交互复杂度。
         self._uploads: dict[str, dict] = {}
+        # 批量入库的内存指纹索引（sha256 -> 条目 id）：只在 `_sha_indexed()` 期间存在。
+        # 平时查重逐条扫（库小、调用稀）；批量导入时每张都扫一遍 + 每张都整表写盘是 O(n²)，
+        # 七百张的包就是七百次全量 catalog.json 重写和七百次“库变了”通知。
+        self._sha_index: dict[str, str] | None = None
+        # 后台预热缩略图时渲不出来的内容指纹（坏图/无 PIL）：本进程内不再反复白跑。
+        self._thumb_failed: set[str] = set()
+
+    def _free_bytes(self) -> int | None:
+        """数据目录所在盘的剩余字节；目录还没建就看最近的已存在祖先。查不到回 None。"""
+        probe = self._root
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        try:
+            return shutil.disk_usage(probe).free
+        except Exception:
+            return None
 
     @contextmanager
     def locked(self) -> Iterator[None]:
@@ -232,7 +259,6 @@ class Library:
         self._stickers = {}
         self._groups = {}
         self._zones = {}
-        self._group_zone = {}
         self._active_zone = ""
         self._official_seeded = False
         self._official_pack_version = 0
@@ -247,13 +273,15 @@ class Library:
         # 轮 I 语义改一寸：**空说明也保留键**——`{名: ""}` 的意思是
         # “这个分类在册（主人建过/图还住着），只是暂时没写说明”。
         # 分类的生死从此只由 create_group/remove_group 决定，写空说明不再顺手杀分类。
+        legacy_groups: dict[str, str] = {}
         groups_raw = raw.get("groups") if isinstance(raw, dict) else None
         if isinstance(groups_raw, dict):
             for key, value in groups_raw.items():
                 group = normalize_group(key)
                 if not group or not isinstance(value, str):
                     continue
-                self._groups[group] = value.strip()[:GROUP_DESC_MAX_CHARS]
+                legacy_groups[group] = value.strip()[:GROUP_DESC_MAX_CHARS]
+        legacy_group_zone: dict[str, str] = {}
         # --- 区（v0.11.0 J-1）：宽松读三键，坏项逐项丢 ---
         zones_raw = raw.get("zones") if isinstance(raw, dict) else None
         if isinstance(zones_raw, list) and zones_raw:
@@ -279,7 +307,7 @@ class Library:
                 for group_name, zone_id in gz_raw.items():
                     group = normalize_group(group_name)
                     if group and isinstance(zone_id, str) and zone_id in self._zones:
-                        self._group_zone[group] = zone_id
+                        legacy_group_zone[group] = zone_id
             active_raw = raw.get("active_zone")
             if isinstance(active_raw, str) and active_raw in self._zones:
                 self._active_zone = active_raw
@@ -291,35 +319,66 @@ class Library:
         self._official_pack_version = (
             version_raw if isinstance(version_raw, int) and not isinstance(version_raw, bool) and version_raw > 0 else 0
         )
+        # v4：按区分桶的分类表。指不到区的桶先攒着，补齐区之后并进默认区（不因脏数据拒整本库）。
+        zone_groups_raw = raw.get("zone_groups") if isinstance(raw, dict) else None
+        stray_groups: dict[str, str] = {}
+        has_zone_groups = isinstance(zone_groups_raw, dict)
+        if isinstance(zone_groups_raw, dict):
+            for zone_id, mapping in zone_groups_raw.items():
+                if not isinstance(mapping, dict):
+                    continue
+                known_zone = isinstance(zone_id, str) and zone_id in self._zones
+                bucket = self._groups.setdefault(zone_id, {}) if known_zone else stray_groups
+                for key, value in mapping.items():
+                    group = normalize_group(key)
+                    if group and isinstance(value, str):
+                        bucket.setdefault(group, value.strip()[:GROUP_DESC_MAX_CHARS])
         self._loaded = True
         self._io_dirty = False
-        self._ensure_zone_invariant(migrated=legacy_shape and self._catalog_seen)
+        self._ensure_zone_invariant(
+            migrated=(legacy_shape or not has_zone_groups) and self._catalog_seen,
+            legacy=None if has_zone_groups else (legacy_groups, legacy_group_zone),
+            stray=stray_groups,
+        )
         return LibraryResult(ok=True)
 
-    def _ensure_zone_invariant(self, *, migrated: bool = False) -> None:
+    def _ensure_zone_invariant(
+        self,
+        *,
+        migrated: bool = False,
+        legacy: tuple[dict[str, str], dict[str, str]] | None = None,
+        stray: dict[str, str] | None = None,
+    ) -> None:
         """区的地板：没有区就造一个默认区；激活位、分类归属、图上 zone 全部补齐。
 
         旧库（migrated=True 或整库无区）全部进默认区（第一个区）；
         新库里指不到区的分类/图也兜到默认区——宽松读的铁律是**永不因脏数据拒绝整本库**。
+        `legacy` 是 v3 及以前的 (扁平 groups, group_zone)：旧语义里分类住哪区、图就在哪区，
+        这里按它把分类分进各区的桶，并把图上的 zone 对齐到分类的家。
         """
         if not self._zones:
             self._zones = {new_zone_id(set()): {"name": DEFAULT_ZONE_NAME, "desc": ""}}
         first = next(iter(self._zones))
         if self._active_zone not in self._zones:
             self._active_zone = first
-        for group in self._groups:
-            self._group_zone.setdefault(group, first)
+        for group, desc in (stray or {}).items():
+            self._groups.setdefault(first, {}).setdefault(group, desc)
+        homes: dict[str, str] = {}
+        if legacy is not None:
+            legacy_groups, legacy_group_zone = legacy
+            homes = {group: legacy_group_zone.get(group) or first for group in legacy_groups}
+            homes.update(legacy_group_zone)
+            for group, desc in legacy_groups.items():
+                self._groups.setdefault(homes[group], {})[group] = desc
         for sticker_id, sticker in self._stickers.items():
-            mapped = self._group_zone.get(sticker.group) if sticker.group else None
-            want = mapped or (sticker.zone if sticker.zone in self._zones else first)
+            want = homes.get(sticker.group) if sticker.group else None
+            want = want or (sticker.zone if sticker.zone in self._zones else first)
             if sticker.zone != want:
                 self._stickers[sticker_id] = replace(sticker, zone=want)
-                if sticker.group:
-                    self._group_zone.setdefault(sticker.group, want)
         if migrated:
             # 一次性迁移写盘：失败只是下次再迁一遍（幂等），不把读拖死。
             self.save()
-            self._log("catalog migrated to zones v2")
+            self._log(f"catalog migrated to v{CATALOG_VERSION} (zone-scoped categories)")
 
     @_serialized
     def save(self) -> LibraryResult:
@@ -335,7 +394,9 @@ class Library:
                 "version": CATALOG_VERSION,
                 "updated_at": time.time(),
                 "stickers": [s.as_dict() for s in self._stickers.values()],
-                "groups": dict(self._groups),
+                "zone_groups": {
+                    zone_id: dict(self._groups.get(zone_id, {})) for zone_id in self._zones
+                },
                 "zones": [
                     {
                         **({"builtin": True} if meta.get("builtin") else {}),
@@ -346,8 +407,17 @@ class Library:
                     for zone_id, meta in self._zones.items()
                 ],
                 "active_zone": self._active_zone,
-                "group_zone": dict(self._group_zone),
             }
+            # 降级兜底（v4）：旧版插件只认扁平 groups / group_zone，同名分类取 tab 序第一个区。
+            legacy_groups: dict[str, str] = {}
+            legacy_group_zone: dict[str, str] = {}
+            for zone_id in self._zones:
+                for group, desc in self._groups.get(zone_id, {}).items():
+                    if group not in legacy_groups:
+                        legacy_groups[group] = desc
+                        legacy_group_zone[group] = zone_id
+            payload["groups"] = legacy_groups
+            payload["group_zone"] = legacy_group_zone
             # J-2：播种台账只在真时写键（纯插入，旧库/未播种库的盘形一字不变）。
             if self._official_seeded:
                 payload["official_seeded"] = True
@@ -421,23 +491,38 @@ class Library:
     def active_zone(self) -> str:
         return self._active_zone
 
+    def _zone_has_group(self, zone_id: str, group: str) -> bool:
+        """这个区里有没有这个分类（建过的 ∪ 有图在住的）。"""
+        if group in self._groups.get(zone_id, {}):
+            return True
+        return any(s.group == group and self.zone_of_sticker(s) == zone_id for s in self._stickers.values())
+
+    def _zones_with_group(self, group: str) -> list[str]:
+        """有这个分类名的区（tab 序）。v4 起分类按区独立，同名可以有多个家。"""
+        return [zone_id for zone_id in self._zones if self._zone_has_group(zone_id, group)]
+
+    def _resolve_group_zone(self, group: str, *prefer: str) -> str:
+        """没指明区时，一个分类名指的是哪个区：先看 `prefer`，再看激活区，再按 tab 序；都没有回空串。"""
+        homes = self._zones_with_group(group)
+        for zone_id in (*prefer, self._active_zone):
+            if zone_id and zone_id in homes:
+                return zone_id
+        return homes[0] if homes else ""
+
     @_serialized
     def zone_of_group(self, group: str) -> str:
-        return self._group_zone.get(group, "")
+        """分类名所在的区（同名多区时激活区优先，其次 tab 序）；没有回空串。"""
+        return self._resolve_group_zone(group)
 
     @_serialized
     def zone_of_sticker(self, sticker: Sticker) -> str:
-        """图在哪个区：分类住哪区它就在哪区（分类归属优先），未分组看自己的 zone。"""
-        if sticker.group:
-            mapped = self._group_zone.get(sticker.group)
-            if mapped:
-                return mapped
+        """图在哪个区：看条目自己的 zone（v4 起分类按区独立，不再由分类名反推）。"""
         return sticker.zone if sticker.zone in self._zones else self._active_zone
 
     @_serialized
     def zone_group_names(self, zone_id: str) -> set[str]:
         """一个区里的分类名（显式 ∪ 区内图在住的隐式）。跨区查名请走 `group_names()`。"""
-        names = {g for g, z in self._group_zone.items() if z == zone_id and g in self._groups}
+        names = set(self._groups.get(zone_id, {}))
         names |= {s.group for s in self._stickers.values() if s.group and self.zone_of_sticker(s) == zone_id}
         return names
 
@@ -517,17 +602,13 @@ class Library:
         if len(self._zones) <= 1:
             return False, "zone_last", 0
         victims = [(sid, s) for sid, s in self._stickers.items() if self.zone_of_sticker(s) == zone_id]
-        gone_groups = [g for g, z in self._group_zone.items() if z == zone_id]
         snapshot_stickers = dict(self._stickers)
-        snapshot_groups = dict(self._groups)
-        snapshot_group_zone = dict(self._group_zone)
+        snapshot_groups = {z: dict(bucket) for z, bucket in self._groups.items()}
         snapshot_zone = self._zones.get(zone_id)
         snapshot_active = self._active_zone
         for sid, _ in victims:
             self._stickers.pop(sid)
-        for group in gone_groups:
-            self._groups.pop(group, None)
-            self._group_zone.pop(group, None)
+        self._groups.pop(zone_id, None)
         self._zones.pop(zone_id)
         if self._active_zone == zone_id:
             self._active_zone = next(iter(self._zones))
@@ -535,7 +616,6 @@ class Library:
         if not saved.ok:
             self._stickers = snapshot_stickers
             self._groups = snapshot_groups
-            self._group_zone = snapshot_group_zone
             if snapshot_zone is not None:
                 self._zones[zone_id] = snapshot_zone
             self._active_zone = snapshot_active
@@ -618,7 +698,7 @@ class Library:
         upgraded = self.refresh_official_labels(pack_path) if force else None
         if upgraded and upgraded["status"] in {"io", "invalid_assets"}:
             return upgraded
-        summary = self.import_pack(pack_path, zone=zone_id)
+        summary = self.import_pack(pack_path, zone=zone_id, honor_pack_zones=False)
         if summary["rejected"] == 0 and summary["failed"] == 0:
             self._official_seeded = True
             self.save()
@@ -702,12 +782,11 @@ class Library:
         plan = plan_label_refresh(
             official,
             entries,
-            self._groups,
+            self._groups.get(zone_id, {}),
             parse_manifest_groups(raw),
         )
         old_stickers = dict(self._stickers)
-        old_groups = dict(self._groups)
-        old_group_zone = dict(self._group_zone)
+        old_groups = {z: dict(bucket) for z, bucket in self._groups.items()}
         created: list[Path] = []
         # Publish different filenames first; the old catalog remains usable if interrupted.
         try:
@@ -729,10 +808,8 @@ class Library:
             return {"status": "io", "error": ERR_IO}
         for sticker_id, patch in plan.patches:
             self._stickers[sticker_id] = replace(self._stickers[sticker_id], **patch)
-        for group_name in plan.new_groups:
-            # 包里的新分类登记进官方区（陷阱 23：分类不跨区搬家，已有归属的不改）。
-            self._group_zone.setdefault(group_name, zone_id)
-        self._groups.update(plan.group_descs)
+        # 包里的新分类随图住进官方区（v4 起分类按区独立，图上的 zone 不变即可）；说明只补缺。
+        self._groups.setdefault(zone_id, {}).update(plan.group_descs)
         previous = self._official_pack_version
         self._official_pack_version = version
         saved = self.save()
@@ -740,7 +817,6 @@ class Library:
             self._official_pack_version = previous
             self._stickers = old_stickers
             self._groups = old_groups
-            self._group_zone = old_group_zone
             self._discard_upgrade_files(created)
             return {"status": "io", "error": saved.code}
         referenced = {s.file for s in self._stickers.values()}
@@ -778,21 +854,27 @@ class Library:
                 self._log(f"official asset cleanup deferred: {path.name}")
 
     @_serialized
-    def group_descs(self) -> dict[str, str]:
-        """组名 -> 一句话说明（副本）。"""
-        return dict(self._groups)
+    def group_descs(self, zone: str = "") -> dict[str, str]:
+        """一个区的 组名 -> 一句话说明（副本）；`zone` 空 = 激活区（她看到的那一份）。"""
+        return dict(self._groups.get(zone or self._active_zone, {}))
 
     @_serialized
-    def group_names(self) -> set[str]:
+    def group_names(self, zone: str | None = None) -> set[str]:
         """在册分类名（轮 I）：主人建过的（含零张的空分类）∪ 有图在住的（隐式分类）。
 
         一把尺量两处：入口层判“这个组存不存在”、面板层列可移入的分类，
         都从这里取，不再各自拼一遍 `sticker groups | group_descs`。
+        `zone` 给区 id 就只看那个区；不给（None）是全库所有区的并集。
         """
-        return {sticker.group for sticker in self._stickers.values() if sticker.group} | set(self._groups)
+        if zone is not None:
+            return self.zone_group_names(zone or self._active_zone)
+        names = {sticker.group for sticker in self._stickers.values() if sticker.group}
+        for bucket in self._groups.values():
+            names |= set(bucket)
+        return names
 
     @_serialized
-    def set_group_desc(self, name: Any, desc: Any) -> tuple[bool, str]:
+    def set_group_desc(self, name: Any, desc: Any, zone: Any = "") -> tuple[bool, str]:
         """写/改/清一个分类的说明；回 (是否成功, 错误码)。
 
         合法性在入口层把关（group_required / group_desc_too_long），这里只兕宽钳位；
@@ -802,16 +884,22 @@ class Library:
         group = normalize_group(name)
         if not group:
             return False, "group_required"
+        if zone and (not isinstance(zone, str) or zone not in self._zones):
+            return False, "zone_not_found"
+        target_zone = zone if isinstance(zone, str) and zone else (
+            self._resolve_group_zone(group) or self._active_zone
+        )
         cleaned = desc.strip()[:GROUP_DESC_MAX_CHARS] if isinstance(desc, str) else ""
-        existed = group in self._groups
-        previous = self._groups.get(group, "")
-        self._groups[group] = cleaned
+        bucket = self._groups.setdefault(target_zone, {})
+        existed = group in bucket
+        previous = bucket.get(group, "")
+        bucket[group] = cleaned
         saved = self.save()
         if not saved.ok:
             if existed:
-                self._groups[group] = previous
+                bucket[group] = previous
             else:
-                self._groups.pop(group, None)
+                bucket.pop(group, None)
             return False, saved.code or ERR_IO
         return True, ""
 
@@ -821,8 +909,8 @@ class Library:
 
         空分类是合法状态：她在目录里看不见它、也发不出它（`format_group_overview`
         与发图候选都只从有图的贴纸算）——分类是**管理概念**，不是发送目标。
-        重名回 `group_exists`：**全局唯一**（跨区也算）——检索、目录、台账只认名字，
-        允许两区同名会让她在激活区里发出另一区的图。区不存在回 `zone_not_found`。
+        重名回 `group_exists`：**区内唯一**（v4 起分类按区独立，不同区可以同名——
+        她只看激活区，目录与候选都从激活区的图算，不会串到别的区）。区不存在回 `zone_not_found`。
         """
         group = normalize_group(name)
         if not group:
@@ -830,54 +918,57 @@ class Library:
         if zone and (not isinstance(zone, str) or zone not in self._zones):
             return False, "zone_not_found"
         target_zone = zone if isinstance(zone, str) and zone else self._active_zone
-        if group in self.group_names():
+        if self._zone_has_group(target_zone, group):
             return False, "group_exists"
         cleaned = desc.strip()[:GROUP_DESC_MAX_CHARS] if isinstance(desc, str) else ""
-        self._groups[group] = cleaned
-        self._group_zone[group] = target_zone
+        bucket = self._groups.setdefault(target_zone, {})
+        bucket[group] = cleaned
         saved = self.save()
         if not saved.ok:
-            self._groups.pop(group, None)
-            self._group_zone.pop(group, None)
+            bucket.pop(group, None)
             return False, saved.code or ERR_IO
         self._log(f"group created: {group} zone={target_zone}")
         return True, ""
 
     @_serialized
-    def remove_group(self, name: Any) -> tuple[bool, str, int]:
+    def remove_group(self, name: Any, zone: Any = "") -> tuple[bool, str, int]:
         """删分类，**连带删掉这一组的图与文件**（主人拍板 1C）；回 (成功, 错误码, 删掉的张数)。
 
         纪律照 `remove()`：先改内存、`save()` 落盘成功再动文件（失败回滚内存，
         绝不留“目录里没这张、盘上还留着”的暗孤儿）；单个文件删不掉只记日志
         （孤儿文件由 `repair()` 收尾）。张数回给入口，面板确认后如实报数。
+        v4：只拆 `zone` 那个区里的同名分类（不给区 = 激活区优先的那一个），别的区同名分类不受牵连。
         """
         group = normalize_group(name)
         if not group:
             return False, "group_required", 0
-        if group not in self.group_names():
+        if zone and (not isinstance(zone, str) or zone not in self._zones):
+            return False, "zone_not_found", 0
+        target_zone = zone if isinstance(zone, str) and zone else self._resolve_group_zone(group)
+        if not target_zone or not self._zone_has_group(target_zone, group):
             return False, "group_not_found", 0
-        victims = [(sid, sticker) for sid, sticker in self._stickers.items() if sticker.group == group]
+        victims = [
+            (sid, sticker) for sid, sticker in self._stickers.items()
+            if sticker.group == group and self.zone_of_sticker(sticker) == target_zone
+        ]
         for sid, _ in victims:
             self._stickers.pop(sid)
-        existed = group in self._groups
-        previous = self._groups.get(group, "")
-        previous_zone = self._group_zone.pop(group, "")
-        self._groups.pop(group, None)
+        bucket = self._groups.get(target_zone, {})
+        existed = group in bucket
+        previous = bucket.pop(group, "")
         saved = self.save()
         if not saved.ok:
             for sid, sticker in victims:
                 self._stickers[sid] = sticker
             if existed:
-                self._groups[group] = previous
-            if previous_zone:
-                self._group_zone[group] = previous_zone
+                bucket[group] = previous
             return False, saved.code or ERR_IO, 0
         for sid, sticker in victims:
             try:
                 self.image_path(sticker).unlink(missing_ok=True)
             except Exception:
                 self._log(f"sticker file removal failed: id={sid}")
-        self._log(f"group removed: {group} stickers={len(victims)}")
+        self._log(f"group removed: {group} zone={target_zone} stickers={len(victims)}")
         return True, "", len(victims)
 
     # ------------------------------------------------------------------
@@ -913,7 +1004,6 @@ class Library:
         # 所以这里不需要再做路径逃逸检查——检查在 add() 的入库口。
         return self.stickers_dir / sticker.file
 
-    @_serialized
     def thumb_for(self, sticker: Sticker, *, build: Any = build_thumb) -> bytes | None:
         """取这张图的缩略图字节；盘上没有就现做一份并落盘。`None` = 拿不到，调用方**降级回原图**。
 
@@ -923,6 +1013,10 @@ class Library:
         两条不许做错的尺：
         - **命中缓存时绝不读原图**（本轮省的就是那 34.7MB，顺手 `read_bytes()` 一下等于白做）；
         - 任何一步失败都只许"没有缩略图"，不许让格子空白——所以降级路径是回原图，不是报错。
+
+        不拿图库锁（2026-12-03）：这里只读图片文件、写自己的缓存文件，不碰任何条目状态；
+        以前整段持锁，一张大动图渲几十毫秒期间连发图、刷新面板都得排队，批量取图也只能一张张来。
+        临时文件名带线程号，几条线程同时渲同一张图也不会互相踩。
         """
         digest = sticker.sha256
         if digest:
@@ -941,23 +1035,143 @@ class Library:
         if not blob:
             return None
         path = self.thumbs_dir / thumb_filename(digest)
+        tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
         try:
             self.thumbs_dir.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".jpg.tmp")
             tmp.write_bytes(blob)
             tmp.replace(path)
         except Exception:  # noqa: BLE001 - 写不下只是下次还要重做，这一次照样给得出图
             self._log("thumb cache write failed; serving it anyway")
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
         return blob
+
+    def thumbs_for(self, stickers: list[Sticker], *, workers: int = 4) -> dict[str, bytes | None]:
+        """一批图的缩略图（面板图墙批量取图用）：缓存命中的直接读，没缓存的几条线程并行现做。
+
+        回 {sticker id: 字节或 None}；None 的含义同 `thumb_for`（调用方降级回原图）。
+        """
+        out: dict[str, bytes | None] = {}
+        misses: list[Sticker] = []
+        for sticker in stickers:
+            cached = self.thumbs_dir / thumb_filename(sticker.sha256) if sticker.sha256 else None
+            if cached is not None and cached.is_file():
+                try:
+                    out[sticker.id] = cached.read_bytes()
+                    continue
+                except Exception:  # noqa: BLE001 - 读不动就当没缓存，下面重做
+                    pass
+            misses.append(sticker)
+        if len(misses) == 1:
+            out[misses[0].id] = self.thumb_for(misses[0])
+        elif misses:
+            with ThreadPoolExecutor(max_workers=max(1, min(workers, len(misses))), thread_name_prefix="thumb") as pool:
+                for sticker, blob in zip(misses, pool.map(self.thumb_for, misses)):
+                    out[sticker.id] = blob
+        return out
+
+    def missing_thumbs(self) -> list[Sticker]:
+        """还没有缩略图缓存的图（先导入的在前）；后台预热用。目录只列一次，不逐张 stat。"""
+        try:
+            present = {p.name for p in self.thumbs_dir.iterdir()} if self.thumbs_dir.is_dir() else set()
+        except OSError:
+            present = set()
+        with self._state_lock:
+            rows = sorted(self._stickers.values(), key=lambda s: (s.added_at, s.id))
+        return [
+            s for s in rows
+            if s.sha256 and s.sha256 not in self._thumb_failed and thumb_filename(s.sha256) not in present
+        ]
+
+    def warm_thumbs(self, stop: threading.Event | None = None) -> int:
+        """把缺的缩略图挨张做好（单线程、可随时叫停）；回新做出来的张数。
+
+        导入几百张后图墙第一次打开不用再现场渲图；渲不出来的记进 `_thumb_failed`，本进程内不再重试。
+        """
+        made = 0
+        for sticker in self.missing_thumbs():
+            if stop is not None and stop.is_set():
+                break
+            if self.thumb_for(sticker):
+                made += 1
+            elif sticker.sha256:
+                self._thumb_failed.add(sticker.sha256)
+        if made:
+            self._log(f"thumbs warmed: {made}")
+        return made
 
     # ------------------------------------------------------------------
     # 写路径
     # ------------------------------------------------------------------
 
+    def _build_sha_index(self) -> dict[str, str]:
+        """一次性建指纹索引（顺手回填旧条目指纹，与 `_find_duplicate` 同一把尺）。"""
+        index: dict[str, str] = {}
+        backfilled = False
+        for sticker in list(self._stickers.values()):
+            sha = sticker.sha256
+            if not sha:
+                try:
+                    sha = content_sha256(self.image_path(sticker).read_bytes())
+                except Exception:
+                    continue
+                self._stickers[sticker.id] = sticker.with_sha256(sha)
+                backfilled = True
+            index.setdefault(sha, sticker.id)
+        if backfilled:
+            self.save()
+        return index
+
+    @contextmanager
+    def _sha_indexed(self) -> Iterator[None]:
+        """批量入库期间查重走内存索引（O(1)），`add` 成功时同步登记。可重入。"""
+        with self._state_lock:
+            if self._sha_index is not None:
+                yield
+                return
+            self._sha_index = self._build_sha_index()
+            try:
+                yield
+            finally:
+                self._sha_index = None
+
+    def _commit_pending(self, pending: list[str]) -> int:
+        """把 `add(persist=False)` 攒下的条目一次写盘；回被回滚的张数（0 = 成功）。
+
+        写盘失败时与单张 `add` 同一纪律：内存里撤掉这批条目、删掉刚落的图片文件，
+        让盘面与内存一致，导入计数如实改记 failed。
+        """
+        if not pending:
+            return 0
+        if self.save().ok:
+            pending.clear()
+            return 0
+        lost = 0
+        for sticker_id in pending:
+            sticker = self._stickers.pop(sticker_id, None)
+            if sticker is None:
+                continue
+            lost += 1
+            if self._sha_index is not None and self._sha_index.get(sticker.sha256) == sticker_id:
+                self._sha_index.pop(sticker.sha256, None)
+            try:
+                self.image_path(sticker).unlink(missing_ok=True)
+            except Exception:
+                pass
+        pending.clear()
+        self._log(f"bulk commit failed: rolled back {lost} stickers")
+        return lost
+
     def _find_duplicate(self, digest: str) -> Sticker | None:
         """按内容指纹找同图。旧条目（v0.1.1 前入库、无指纹）现算并回填——
         回填是顺手的、幂等的；算不动（文件坏了）则跳过该条目，不阻断查重。
+        批量入库期间（`_sha_indexed`）直接查内存索引。
         """
+        if self._sha_index is not None:
+            hit_id = self._sha_index.get(digest)
+            return self._stickers.get(hit_id) if hit_id else None
         backfilled = False
         hit: Sticker | None = None
         for sticker in list(self._stickers.values()):
@@ -975,6 +1189,13 @@ class Library:
             self.save()  # 回填失败不阻断入库（下次 repair/查重会再试）
         return hit
 
+    def _target_zone(self, zone: str, group: str) -> str:
+        if zone and zone in self._zones:
+            return zone
+        if group:
+            return self._resolve_group_zone(group) or self._active_zone
+        return self._active_zone
+
     @_serialized
     def add(
         self,
@@ -987,14 +1208,18 @@ class Library:
         zone: str = "",
         caption: str = "",
         visible_text: str = "",
+        persist: bool = True,
     ) -> tuple[Sticker | None, str]:
         """入库一张图。返回 (条目, 错误码)；成功时错误码为空。
+
+        `persist=False` 只给批量入库用：图片照常落盘、条目进内存，catalog 写盘由调用方
+        攒批后经 `_commit_pending` 一次完成（失败时整批回滚）。
 
         错误码：invalid_image（不是受支持的图片格式）/ duplicate_image（库里已有同图）/ io_error。
         查重只认内容指纹，不认文件名（见 core/catalog 设计决定 5）。
         group/caption/visible_text 由入口层收敛后才进来（core 层负责合法性，这里只搬运）。
-        区的尺（J-1）：分好类的图跟着分类走（分类住哪区就哪区）；未分组用 zone 参数，
-        再缺省落激活区。
+        区的尺（v4）：给了有效 `zone` 就落那个区（分类名在那个区里就地登记）；没给区时，
+        分好类的图去这个分类名所在的区（激活区优先），都没有就落激活区。
         """
         detected = detect_image_format(data or b"")
         loaded = self.load()
@@ -1030,15 +1255,20 @@ class Library:
             added_at=moment,
             sha256=digest,
             group=group,
-            zone=self._group_zone.get(group) or (zone if zone in self._zones else "") or self._active_zone,
+            zone=self._target_zone(zone, group),
             caption=caption,
             visible_text=visible_text,
         )
         self._stickers[sticker_id] = sticker
-        saved = self.save()
-        if not saved.ok:
-            self._stickers.pop(sticker_id, None)
-            return None, saved.code
+        if self._sha_index is not None:
+            self._sha_index.setdefault(digest, sticker_id)
+        if persist:
+            saved = self.save()
+            if not saved.ok:
+                self._stickers.pop(sticker_id, None)
+                if self._sha_index is not None and self._sha_index.get(digest) == sticker_id:
+                    self._sha_index.pop(digest, None)
+                return None, saved.code
         self._log(f"sticker added: id={sticker_id} bytes={len(data)}")
         return sticker, ""
 
@@ -1086,10 +1316,14 @@ class Library:
         if "group" in patch and sticker.suggested_group:
             patch["suggested_group"] = ""  # 主人定了分类，模型的建议就不再提
         if "group" in patch and patch["group"]:
-            # J-1：换分类 = 换住户；图跟着分类搬区（隐式新名字就地登记到目标区）。
-            mapped = self._group_zone.get(patch["group"]) or sticker.zone or self._active_zone
-            self._group_zone.setdefault(patch["group"], mapped)
-            patch["zone"] = mapped
+            # v4：分类名先在图自己的区里找；本区没有、而全库只有一个区有这个名字时，
+            # 图跟着搬过去（兼容“换分类 = 换住户”的老用法）；都没有就在本区就地成为隐式分类。
+            current = self.zone_of_sticker(sticker)
+            if not self._zone_has_group(current, patch["group"]):
+                homes = self._zones_with_group(patch["group"])
+                if len(homes) == 1:
+                    current = homes[0]
+            patch["zone"] = current
         updated = replace(sticker, **patch) if patch else sticker
         self._stickers[sticker_id] = updated
         saved = self.save()
@@ -1249,15 +1483,12 @@ class Library:
                 dirty = True
         if dirty:
             self.save()
-        # 区卫生（J-1，不进计数字典：面板三格形状不变）。
-        live_groups = {sticker.group for sticker in self._stickers.values() if sticker.group}
-        stale = [g for g, z in self._group_zone.items() if g not in live_groups and g not in self._groups]
-        for group in stale:
-            self._group_zone.pop(group, None)
+        # 区卫生（J-1，不进计数字典：面板三格形状不变）：图上 zone 统一成在册区，指不到区的分类桶丢掉。
+        for zone_id in [z for z in self._groups if z not in self._zones]:
+            self._groups.pop(zone_id, None)
+            dirty = True
         for sticker_id, sticker in list(self._stickers.items()):
             want = self.zone_of_sticker(sticker)
-            if sticker.group:
-                self._group_zone.setdefault(sticker.group, want)
             if sticker.zone != want:
                 self._stickers[sticker_id] = replace(sticker, zone=want)
                 dirty = True
@@ -1320,6 +1551,7 @@ class Library:
         结果是给面板的小回包：`{"file": 路径, "exported": n, "skipped": n}`——
         **绝不回包字节**（ZeroMQ 控制帧 4.56MiB 上限，见 DESIGN 陷阱 14；
         图字节只进磁盘，不进返回值）。
+        v4：每张图带上区名、分类说明按区携带，导回去（本库或别的库）按区名还原。
         """
         moment = time.time() if now is None else now
         stickers = self.all()
@@ -1340,7 +1572,9 @@ class Library:
         included: list[Sticker] = []
         for sticker in stickers:
             try:
-                self.image_path(sticker).read_bytes()  # 只验可读，字节由 zip 自己写
+                # 只验可读（读 1 字节，不把整库读两遍），字节由 zip 自己流式写
+                with self.image_path(sticker).open("rb") as handle:
+                    handle.read(1)
             except Exception:
                 skipped += 1
                 continue
@@ -1350,12 +1584,23 @@ class Library:
             return {}, "pack_too_many_entries"
         try:
             with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as pack:
-                pack.writestr(
-                    PACK_MANIFEST_FILENAME,
-                    json.dumps(build_manifest(included, self.group_descs()), ensure_ascii=False, indent=2),
+                zone_rows = [
+                    {"name": meta["name"], "desc": meta["desc"], "groups": dict(self._groups.get(zone_id, {}))}
+                    for zone_id, meta in self._zones.items()
+                ]
+                manifest = build_manifest(
+                    included,
+                    zones=zone_rows,
+                    zone_of=lambda sticker: self._zones[self.zone_of_sticker(sticker)]["name"],
                 )
+                pack.writestr(PACK_MANIFEST_FILENAME, json.dumps(manifest, ensure_ascii=False, indent=2))
                 for sticker in included:
-                    pack.write(self.image_path(sticker), arcname=f"{PACK_DIR_PREFIX}{sticker.file}")
+                    # png/jpg/gif/webp 本身已压缩，再 deflate 几乎不省空间却很费 CPU：图片一律 STORED。
+                    pack.write(
+                        self.image_path(sticker),
+                        arcname=f"{PACK_DIR_PREFIX}{sticker.file}",
+                        compress_type=zipfile.ZIP_STORED,
+                    )
         except Exception:
             try:
                 target.unlink(missing_ok=True)
@@ -1367,11 +1612,22 @@ class Library:
 
     @_serialized
     def import_pack(
-        self, path: Path, *, group: str = "", tags: list[str] | None = None, zone: str = ""
+        self,
+        path: Path,
+        *,
+        group: str = "",
+        tags: list[str] | None = None,
+        zone: str = "",
+        report: dict[str, Any] | None = None,
+        honor_pack_zones: bool = True,
     ) -> dict[str, int]:
         """导入一个套图 zip（manifest 协议见 core/pack）。返回与收件箱同款四类计数。
 
-        区的尺（J-1）：整包收进 `zone` 指定的区（缺省落激活区）；包内分类就地登记到那个区。
+        区的尺（v4）：包自己声明了收藏区（manifest 顶层 `zone` 或条目上的 `zone`）就按区名落区——
+        有同名区进它，没有就新建（第一张真要入库时才建，整包都是重复图不会留下空区）；
+        没声明的图收进 `zone` 指定的区（缺省落激活区）。分类按区独立，包内分类就地登记到图所在的区，
+        与别的区同名也不冲突。`report` 给了就填 `zones`（包声明并用到的区名）与 `created_zones`（新建的区名）。
+        `honor_pack_zones=False` 时无视包里的区声明、整包进 `zone`（官方播种用：官方包只进官方区）。
 
         纪律：
         - **zip-slip**：条目名过 `safe_member_name`（core 层唯一的门），目录/上跳/隐藏一律拒；
@@ -1386,17 +1642,14 @@ class Library:
             return summary
         target_zone = zone or self._active_zone
         group = normalize_group(group)
-        group_zones = {name: self.zone_of_group(name) or self._active_zone for name in self.group_names()}
-        group_zones.update({
-            sticker.group: self.zone_of_sticker(sticker)
-            for sticker in self._stickers.values() if sticker.group
-        })
         try:
             pack = open_pack(path)
         except Exception:
             self._log(f"pack unreadable: {path.name}")
             summary["failed"] += 1
             return summary
+        declared_zones: list[str] = []
+        created_zones: list[str] = []
         with pack:
             try:
                 manifest_raw = json.loads(read_pack_manifest(pack).decode("utf-8"))
@@ -1412,8 +1665,34 @@ class Library:
                 manifest_raw = None
             # The manifest byte budget bounds parsing; count overflow before enforcing the image cap.
             parsed = parse_manifest(manifest_raw, limit=None) if manifest_raw is not None else []
-            pack_groups = parse_manifest_groups(manifest_raw) if manifest_raw is not None else {}
-            imported_groups: set[str] = set()
+            default_zone_name, zone_descs = (
+                parse_manifest_zones(manifest_raw) if manifest_raw is not None and honor_pack_zones else ("", {})
+            )
+            if manifest_raw is None:
+                pack_groups: dict[str, dict[str, str]] = {}
+            elif honor_pack_zones:
+                pack_groups = parse_manifest_zone_groups(manifest_raw, default_zone_name)
+            else:
+                pack_groups = {"": parse_manifest_groups(manifest_raw)}  # 不认区：分类说明拍平，整包同一个区
+            zone_ids = {meta["name"]: zone_id for zone_id, meta in self._zones.items()}
+
+            def zone_for(zone_name: str) -> str:
+                """包里的区名 → 本库区 id；没有同名区就当场建一个（随下一次批量写盘落盘）。"""
+                if not zone_name:
+                    return target_zone
+                if zone_name not in declared_zones:
+                    declared_zones.append(zone_name)
+                found = zone_ids.get(zone_name)
+                if found:
+                    return found
+                created = new_zone_id(set(self._zones))
+                self._zones[created] = {"name": zone_name, "desc": zone_descs.get(zone_name, "")}
+                zone_ids[zone_name] = created
+                created_zones.append(created)
+                return created
+
+            # 分类登记要用的：(区 id, 分类名) -> 包里这行分类说明所在的区名键。
+            imported_groups: dict[tuple[str, str], str] = {}
             if parsed:
                 members = {f"{PACK_DIR_PREFIX}{entry.file}": entry for entry in parsed}
             else:
@@ -1422,66 +1701,110 @@ class Library:
                 # 超大包：收下前 PACK_MAX_ENTRIES 个，多出的整批计 rejected。
                 summary["rejected"] += len(members) - PACK_MAX_ENTRIES
                 members = dict(list(members.items())[:PACK_MAX_ENTRIES])
-            for name, entry in members.items():
-                try:
-                    info = pack.getinfo(name)
-                except KeyError:
-                    summary["failed"] += 1  # manifest 报了名但包里没有：如实计
-                    continue
-                if info.is_dir() or info.file_size > MAX_STICKER_BYTES:
-                    summary["rejected"] += 1
-                    continue
-                try:
-                    data = pack.read(name)
-                except Exception:
-                    summary["failed"] += 1
-                    continue
-                file_name = safe_member_name(name)
-                entry_group = entry.group if entry is not None else ""
-                chosen_group = entry_group or group
-                if chosen_group in group_zones and group_zones[chosen_group] != target_zone:
-                    if self._find_duplicate(content_sha256(data)) is not None:
-                        summary["duplicates"] += 1
-                    else:
+            # 批量纪律（2026-12-03）：查重走内存指纹索引，catalog 每 PACK_COMMIT_EVERY 张写一次盘、
+            # 收尾再写一次（顺带登记分类），“库变了”通知随写盘同频。写盘失败整批回滚、计 failed。
+            # 中途崩溃只会留下已落盘但未登记的图片文件，由 repair() 的孤儿清理收走。
+            pending: list[str] = []
+            with self._sha_indexed():
+                for name, entry in members.items():
+                    try:
+                        info = pack.getinfo(name)
+                    except KeyError:
+                        summary["failed"] += 1  # manifest 报了名但包里没有：如实计
+                        continue
+                    if info.is_dir() or info.file_size > MAX_STICKER_BYTES:
                         summary["rejected"] += 1
-                        self._log("pack image rejected: category belongs to another zone")
-                    continue
-                entry_tags = list(entry.tags) if entry is not None and entry.tags else list(tags or [])
-                sticker, error = self.add(
-                    data=data,
-                    desc=entry.desc if entry is not None else desc_from_filename(file_name),
-                    tags=entry_tags,
-                    group=chosen_group,
-                    zone=target_zone,
-                    caption=entry.caption if entry is not None else "",
-                    visible_text=entry.visible_text if entry is not None else "",
-                    now=time.time(),
-                )
-                if error == ERR_DUPLICATE:
-                    summary["duplicates"] += 1
-                elif error:
-                    summary["rejected"] += 1
-                else:
-                    summary["imported"] += 1
-                    if sticker is not None and sticker.group:
-                        imported_groups.add(sticker.group)
-            # 分组说明随包迁移（轮 F）：只补缺不覆盖——主人已写过的组话不被包/import 消音。
-            # J-1：同时把包里的分类登记进目标区（已有归属的不改——分类不跨区搬家）。
-            changed = False
-            for group_name in imported_groups:
-                if group_name not in self._group_zone:
-                    self._group_zone[group_name] = target_zone
-                    changed = True
-                group_desc = pack_groups.get(group_name, "")
-                if group_desc and not self._groups.get(group_name):
-                    self._groups[group_name] = group_desc
-                    changed = True
-            if changed:
-                self.save()
+                        continue
+                    try:
+                        data = pack.read(name)
+                    except Exception:
+                        summary["failed"] += 1
+                        continue
+                    file_name = safe_member_name(name)
+                    zone_key = (
+                        (entry.zone if entry is not None and entry.zone else "") or default_zone_name
+                        if honor_pack_zones else ""
+                    )
+                    if zone_key and self._find_duplicate(content_sha256(data)) is not None:
+                        # 先查重再建区：整包重复（重导一遍）不会凭空多出一个空区。
+                        if zone_key not in declared_zones:
+                            declared_zones.append(zone_key)
+                        summary["duplicates"] += 1
+                        continue
+                    destination = zone_for(zone_key)
+                    entry_group = entry.group if entry is not None else ""
+                    chosen_group = entry_group or group
+                    entry_tags = list(entry.tags) if entry is not None and entry.tags else list(tags or [])
+                    sticker, error = self.add(
+                        data=data,
+                        desc=entry.desc if entry is not None else desc_from_filename(file_name),
+                        tags=entry_tags,
+                        group=chosen_group,
+                        zone=destination,
+                        caption=entry.caption if entry is not None else "",
+                        visible_text=entry.visible_text if entry is not None else "",
+                        now=time.time(),
+                        persist=False,
+                    )
+                    if error == ERR_DUPLICATE:
+                        summary["duplicates"] += 1
+                    elif error:
+                        summary["rejected"] += 1
+                    elif sticker is not None:
+                        summary["imported"] += 1
+                        pending.append(sticker.id)
+                        if sticker.group:
+                            imported_groups.setdefault((destination, sticker.group), zone_key)
+                        if len(pending) >= PACK_COMMIT_EVERY:
+                            lost = self._commit_pending(pending)
+                            summary["imported"] -= lost
+                            summary["failed"] += lost
+                # 分组说明随包迁移（轮 F）：只补缺不覆盖——主人已写过的组话不被包/import 消音。
+                # v4：说明写进图所在那个区的分类表；别的区同名分类不受影响。
+                changed = False
+                for (zone_id, group_name), zone_key in imported_groups.items():
+                    group_desc = pack_groups.get(zone_key, {}).get(group_name) or pack_groups.get("", {}).get(
+                        group_name, ""
+                    )
+                    bucket = self._groups.setdefault(zone_id, {})
+                    if group_desc and not bucket.get(group_name):
+                        bucket[group_name] = group_desc
+                        changed = True
+                # 区说明只补缺：已有同名区且没写说明时，用包里的那句。
+                for zone_name in declared_zones:
+                    zone_id = zone_ids.get(zone_name, "")
+                    desc = zone_descs.get(zone_name, "")
+                    if zone_id in self._zones and desc and not self._zones[zone_id]["desc"]:
+                        self._zones[zone_id] = {**self._zones[zone_id], "desc": desc}
+                        changed = True
+                if pending:
+                    # 一次写盘同时落下最后一批条目与分类登记。
+                    lost = self._commit_pending(pending)
+                    summary["imported"] -= lost
+                    summary["failed"] += lost
+                    if lost and changed:
+                        self.save()  # 条目回滚了，分类登记仍按原逻辑尽力落盘
+                elif changed:
+                    self.save()
+                # 新建的区最后一张图也没收下（坏图/写盘回滚）：撤掉，不留空区。
+                empty = [
+                    zone_id for zone_id in created_zones
+                    if not any(s.zone == zone_id for s in self._stickers.values())
+                ]
+                if empty:
+                    for zone_id in empty:
+                        self._zones.pop(zone_id, None)
+                        self._groups.pop(zone_id, None)
+                    created_zones = [zone_id for zone_id in created_zones if zone_id not in empty]
+                    self.save()
+        if report is not None:
+            report["zones"] = list(declared_zones)
+            report["created_zones"] = [self._zones[zone_id]["name"] for zone_id in created_zones]
         self._log(
             "pack ingested: {} imported={imported} duplicates={duplicates} rejected={rejected} failed={failed}".format(
                 path.name, **summary
             )
+            + (f" zones={len(declared_zones)} created={len(created_zones)}" if declared_zones else "")
         )
         return summary
 
@@ -1587,6 +1910,12 @@ class Library:
         maximum = MAX_STICKER_BYTES if kind == "image" else UPLOAD_MAX_TOTAL_BYTES
         if isinstance(size, int) and not isinstance(size, bool) and size > maximum:
             return "", "upload_too_large"
+        if kind == "zip" and isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            # 大包上限放到 1GiB 后，传到一半撑爆磁盘的代价变大：开会话前先看余量
+            # （暂存 zip + 解出的图片 ≈ 2 倍）。查不到余量不拦——宁可放行也不误伤。
+            free = self._free_bytes()
+            if free is not None and free < size * UPLOAD_FREE_SPACE_FACTOR:
+                return "", "upload_no_space"
         self._gc_uploads()
         sid = new_sticker_id(set(self._uploads))
         path = self.uploads_dir / f".{sid}.part"
@@ -1666,8 +1995,15 @@ class Library:
                 return {}, ERR_IO
             finally:
                 self._drop_upload_file(session["path"])
-        summary = self.import_pack(session["path"], tags=tags, group=group, zone=zone)
+        report: dict[str, Any] = {}
+        summary: dict[str, Any] = dict(
+            self.import_pack(session["path"], tags=tags, group=group, zone=zone, report=report)
+        )
         self._drop_upload_file(session["path"])
+        if report.get("zones"):
+            # 包自带收藏区：告诉面板图实际进了哪些区、哪些是新建的（面板据此提示，不再说“进了当前区”）。
+            summary["zones"] = report["zones"]
+            summary["created_zones"] = report["created_zones"]
         return summary, ""
 
     def _drop_upload(self, sid: str) -> None:

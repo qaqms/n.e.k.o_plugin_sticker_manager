@@ -18,7 +18,7 @@ frozen：本模块零 IO、零 SDK——zip 的读与写在 `services/library.py
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from .catalog import (
     CAPTION_MAX_CHARS,
@@ -29,13 +29,17 @@ from .catalog import (
     normalize_group,
     normalize_optional_text,
     normalize_tags,
+    normalize_zone_name,
     validate_desc,
 )
 
 # v2（v0.3.0）：条目新增 caption/visible_text。v3（轮 F）：顶层新增 groups（组名→一句话说明，
 # “分类=描述”随包迁移）。导入侧从不按版本号硬拒
 # （旧 reader 遇新键会自然忽略，新 reader 遇旧包缺键回空），升号只为诚实。
-PACK_MANIFEST_VERSION = 3
+# v4（2026-12-03）：包可以自带收藏区——顶层 `zone`（{name, desc} 或区名）是整包的默认区，
+# `zones` 列出多个区的说明，条目与 groups 行可各带 `zone`（区名）。导入时按区名落区：
+# 有同名区就进它，没有就新建；没声明区的包照旧落导入时选的区。分类按区独立，同名分类可在不同区并存。
+PACK_MANIFEST_VERSION = 4
 PACK_MANIFEST_FILENAME = "manifest.json"
 # zip 内图片条目的目录前缀。导入时剥掉；导出时必须用同一个。
 PACK_DIR_PREFIX = "stickers/"
@@ -43,9 +47,11 @@ PACK_DIR_PREFIX = "stickers/"
 # 只有官方包写它——`export_pack` 的产物不带（带了就等于拿主人的库当官方库覆写）。
 PACK_VERSION_KEY = "pack_version"
 
-# 单个套图包最多收多少张（防一个"手滑打了整盘截图"的 zip 把库淹了；
-# 与面板批量通道 MAX_BATCH_FILES 同量级但更宽——包里带描述，逐张确认成本低）。
-PACK_MAX_ENTRIES = 512
+# 单个套图包最多收多少张（防一个"手滑打了整盘截图"的 zip 把库淹了）。
+# 2026-12-03 从 512 提到 4096：整理好的个人收藏动辄七八百张，拆包导入纯属折腾；
+# 导入走批量写盘 + 内存指纹索引（services/library.py），几千张也是线性耗时。
+# 导出同受此尺约束，所以整库导出也随之放宽。
+PACK_MAX_ENTRIES = 4096
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,8 @@ class PackEntry:
     caption: str = ""
     visible_text: str = ""
     legacy_sha256: list[str] = field(default_factory=list)
+    # 这张图声明要进的收藏区（区名）；空 = 跟包的默认区，包也没声明就落导入时选的区。
+    zone: str = ""
 
 
 def safe_member_name(name: Any) -> str:
@@ -108,6 +116,7 @@ def pack_entry_from_raw(raw: Any) -> PackEntry | None:
         caption=normalize_optional_text(raw.get("caption"), limit=CAPTION_MAX_CHARS),
         visible_text=normalize_optional_text(raw.get("visible_text"), limit=VISIBLE_TEXT_MAX_CHARS),
         legacy_sha256=parse_legacy_digests(raw.get("legacy_sha256")),
+        zone=normalize_zone_name(raw.get("zone")),
     )
 
 
@@ -156,6 +165,64 @@ def parse_pack_version(raw: Any) -> int:
     return value
 
 
+def _zone_ref(value: Any) -> tuple[str, str]:
+    """一个区的引用：区名字符串，或 {name, desc}。回 (区名, 说明)；认不出回 ("", "")。"""
+    if isinstance(value, Mapping):
+        return normalize_zone_name(value.get("name")), normalize_optional_text(
+            value.get("desc"), limit=GROUP_DESC_MAX_CHARS
+        )
+    return normalize_zone_name(value), ""
+
+
+def parse_manifest_zones(raw: Any) -> tuple[str, dict[str, str]]:
+    """宽松读包自带的收藏区（manifest v4）：回 (整包默认区名, {区名: 说明})。
+
+    顶层 `zone` 是默认区（条目没写 zone 就进它）；`zones` 只补说明，不改默认区。
+    旧包两键都没有 → ("", {})：整包照旧落导入时选的区。
+    """
+    if not isinstance(raw, Mapping):
+        return "", {}
+    descs: dict[str, str] = {}
+    default, desc = _zone_ref(raw.get("zone"))
+    if default:
+        descs[default] = desc
+    listed = raw.get("zones")
+    if isinstance(listed, Iterable) and not isinstance(listed, (str, bytes, Mapping)):
+        for item in listed:
+            name, item_desc = _zone_ref(item)
+            if name and not descs.get(name):
+                descs[name] = item_desc
+    return default, descs
+
+
+def parse_manifest_zone_groups(raw: Any, default_zone: str = "") -> dict[str, dict[str, str]]:
+    """按区读 groups（manifest v4）：{区名: {分类名: 说明}}；行里没写 zone 的归 `default_zone`
+    （空串 = 跟着图落到导入时选的区）。同区同名只认第一行，说明硬截到 GROUP_DESC_MAX_CHARS。"""
+    if not isinstance(raw, Mapping):
+        return {}
+    listed = raw.get("groups")
+    rows: list[tuple[Any, Any, Any]]
+    if isinstance(listed, Mapping):
+        rows = [(name, desc, None) for name, desc in listed.items()]
+    elif isinstance(listed, Iterable) and not isinstance(listed, (str, bytes)):
+        rows = [
+            (item.get("name"), item.get("desc"), item.get("zone"))
+            for item in listed if isinstance(item, Mapping)
+        ]
+    else:
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for name, desc, zone in rows:
+        group = normalize_group(name)
+        if not group:
+            continue
+        zone_name = normalize_zone_name(zone) if zone is not None else default_zone
+        bucket = out.setdefault(zone_name or "", {})
+        if group not in bucket:
+            bucket[group] = normalize_optional_text(desc, limit=GROUP_DESC_MAX_CHARS)
+    return out
+
+
 def parse_manifest_groups(raw: Any) -> dict[str, str]:
     """宽松读顶层 groups（轮 F，manifest v3）：支持 [{name,desc}] 或 {name: desc} 两种形状。
 
@@ -180,13 +247,14 @@ def parse_manifest_groups(raw: Any) -> dict[str, str]:
     return out
 
 
-def sticker_to_manifest_entry(sticker: Sticker) -> dict[str, Any]:
+def sticker_to_manifest_entry(sticker: Sticker, zone_name: str = "") -> dict[str, Any]:
     """导出面的一条：只带迁移有意义的字段。
 
     刻意不带 id/added_at/use_count——id 每库自分配，台账是"这个收藏间自己的经历"，
     换间房不该继承（否则导入方的一批假时间会污染"最近爱用"排序）。
+    `zone_name` 给了就带上区名（v4），导回去能还原到同名区。
     """
-    return {
+    entry = {
         "file": sticker.file,
         "desc": sticker.desc,
         "tags": list(sticker.tags),
@@ -195,15 +263,39 @@ def sticker_to_manifest_entry(sticker: Sticker) -> dict[str, Any]:
         "caption": sticker.caption,
         "visible_text": sticker.visible_text,
     }
+    if zone_name:
+        entry["zone"] = zone_name
+    return entry
 
 
-def build_manifest(stickers: Iterable[Sticker], groups: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """导出包的 manifest.json 形状（轮 F 起随包携带分组说明）。"""
+def build_manifest(
+    stickers: Iterable[Sticker],
+    groups: Mapping[str, str] | None = None,
+    *,
+    zones: Iterable[Mapping[str, Any]] | None = None,
+    zone_of: Callable[[Sticker], str] | None = None,
+) -> dict[str, Any]:
+    """导出包的 manifest.json 形状（轮 F 起随包携带分组说明）。
+
+    v4：`zones` 是 [{name, desc, groups: {分类: 说明}}]，`zone_of` 把图映射到区名——
+    两者都给时每条带 zone、groups 行带 zone，整库导出导回去能按区还原。
+    """
     payload: dict[str, Any] = {
         "version": PACK_MANIFEST_VERSION,
         "app": "sticker_manager",
-        "stickers": [sticker_to_manifest_entry(s) for s in stickers],
+        "stickers": [sticker_to_manifest_entry(s, zone_of(s) if zone_of else "") for s in stickers],
     }
-    if groups:
+    zone_rows = list(zones or [])
+    if zone_rows:
+        payload["zones"] = [{"name": z["name"], "desc": z.get("desc", "")} for z in zone_rows]
+        group_rows = [
+            {"name": name, "desc": desc, "zone": z["name"]}
+            for z in zone_rows
+            for name, desc in sorted((z.get("groups") or {}).items())
+            if desc
+        ]
+        if group_rows:
+            payload["groups"] = group_rows
+    elif groups:
         payload["groups"] = [{"name": name, "desc": desc} for name, desc in sorted(groups.items()) if desc]
     return payload
