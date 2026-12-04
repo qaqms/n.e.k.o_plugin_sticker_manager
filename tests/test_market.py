@@ -434,6 +434,35 @@ def test_plugin_entries_download_and_import(tmp_path, run_async, monkeypatch):
     assert str(unknown.error) == "market_pack_unknown"
     assert again["packs"][0]["status"] == "installed"
     assert plugin._library.count() == 6
+    # 图库原来是空的：下完直接让猫娘用这套，新手不用自己去设使用区
+    assert status["job"]["summary"]["activated"] == "演示包"
+    active = [z for z in plugin._library.zones() if z["active"]][0]
+    assert active["name"] == "演示包"
+
+
+def test_market_install_keeps_a_zone_already_in_use(tmp_path, run_async, monkeypatch):
+    from conftest import PNG_BYTES, FakeHostContext, build_plugin
+
+    monkeypatch.setattr(market_mod, "SEGMENT_BYTES", 4096)
+    _, net, _, _, _ = _setup(tmp_path / "scratch")
+    plugin, _host = build_plugin(FakeHostContext(data_root=tmp_path / "data"))
+    assert plugin._library.load().ok
+    before = plugin._library.active_zone()
+    _, error = plugin._library.add(data=PNG_BYTES + b"mine", desc="我的图", tags=[])
+    assert not error
+    market = plugin._market
+    market._client_factory = net.client
+    market._index_urls = ("https://raw.githubusercontent.com/qaqms/neko-sticker-packs/main/index.json",)
+
+    async def go():
+        await plugin.market_install_entry(pack="demo")
+        await asyncio.wait_for(market._task, 10)
+        return (await plugin.market_status_entry()).value
+
+    status = run_async(go())
+    assert status["job"]["state"] == "done"
+    assert "activated" not in status["job"]["summary"]
+    assert plugin._library.active_zone() == before
 
 
 def test_discard_by_pack_id_after_restart(tmp_path, run_async, monkeypatch):

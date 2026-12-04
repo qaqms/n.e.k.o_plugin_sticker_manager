@@ -1,6 +1,10 @@
-// 概览页（0.9.7 面板重构）：打开面板先回答“插件在不在正常干活”，再列出需要主人处理的事。
+// 首页（0.9.7 面板重构）：打开面板先回答“插件在不在正常干活”，再列出需要主人处理的事。
 // 只读为主；唯一的写操作是“测试选图”，其余按钮都只是跳到对应页面。
+// 2026-12-03：猫娘正在用的区里还没有能用的图时，顶上先放三步新手引导——
+// ① 挑一套（市场卡片就嵌在这里，点了直接下）② 下完自动让她用上 ③ 打开开关、测试选图。
 import { Alert, Button, useRef, useState } from "@neko/plugin-ui";
+import { MarketPage } from "./market_page";
+import type { MarketModel } from "../market_model";
 import { useStickerPreview } from "../preview";
 import { LabelProgress } from "./label_progress";
 import type { LabelControl } from "./label_progress";
@@ -21,6 +25,10 @@ export function OverviewPage(props: {
   onRefreshFailed?: () => void;
   onRefreshRecovered?: () => void;
   onEnable?: () => void;
+  onboarding?: boolean;
+  market?: MarketModel;
+  onOpenZone?: (zoneId: string) => void;
+  onActivateZone?: (zoneId: string) => void;
 }) {
   const surface = props.surface;
   const t = surface.t;
@@ -94,7 +102,8 @@ export function OverviewPage(props: {
         });
 
   const todo: Array<{ key: string; text: string; action?: any }> = [];
-  if (!state.enabled) {
+  const guide = !!props.onboarding;
+  if (!state.enabled && !guide) {
     todo.push({
       key: "off",
       text: t("panel.overview.todo.off", { defaultValue: "发表情包已关闭，猫娘不会发图。" }),
@@ -145,21 +154,107 @@ export function OverviewPage(props: {
       ),
     });
   }
-  if (!activeRows.length) {
+  if (!activeRows.length && !guide) {
     todo.push({
       key: "empty",
       text: t("panel.overview.todo.empty", { defaultValue: "使用区里还没有图。先导入一些表情包。" }),
       action: (
-        <Button disabled={!!props.disabled} onClick={() => props.onGo("import")}>
+        <Button disabled={!!props.disabled} onClick={() => props.onGo("get")}>
           {t("panel.overview.todo.import_go", { defaultValue: "去导入" })}
         </Button>
       ),
     });
   }
 
+  const name = state.lanlan || t("panel.guide.her", { defaultValue: "猫娘" });
+  const hasImages = activeRows.some((row) => !row.disabled);
+  const stepClass = (done: boolean, current: boolean) =>
+    `sticker-step${done ? " is-done" : current ? " is-current" : ""}`;
+  const stepNum = (n: number, done: boolean) => (
+    <span className="sticker-step-num" aria-hidden="true">{done ? "✓" : String(n)}</span>
+  );
+
   return (
     <div className="sticker-overview">
       {note ? <Alert tone={failed ? "danger" : "info"} message={note} /> : null}
+      {guide ? (
+        <section className="sticker-guide" aria-label={t("panel.guide.title", { name, defaultValue: "三步让{name}在聊天里发表情包" })}>
+          <h2 className="sticker-guide-title">
+            {t("panel.guide.title", { name, defaultValue: "三步让{name}在聊天里发表情包" })}
+          </h2>
+          <ol className="sticker-steps">
+            <li className={stepClass(hasImages, !hasImages)}>
+              {stepNum(1, hasImages)}
+              <div className="sticker-step-body">
+                <h3 className="sticker-section-title">{t("panel.guide.pick", { defaultValue: "挑一套表情包" })}</h3>
+                {hasImages ? (
+                  <p className="sticker-muted">
+                    {t("panel.guide.picked", {
+                      count: activeRows.filter((row) => !row.disabled).length,
+                      zone: active?.name || "—",
+                      defaultValue: "「{zone}」里有 {count} 张可用的图。",
+                    })}
+                  </p>
+                ) : props.market ? (
+                  <MarketPage
+                    surface={surface}
+                    model={props.market}
+                    disabled={props.disabled}
+                    compact
+                    zones={zones}
+                    onOpenZone={props.onOpenZone}
+                    onActivateZone={props.onActivateZone}
+                  />
+                ) : null}
+                {hasImages ? null : (
+                  <p className="sticker-muted">
+                    {t("panel.guide.own", { defaultValue: "也可以用自己的图片或 zip 套图包。" })}
+                    {" "}
+                    <Button disabled={!!props.disabled} onClick={() => props.onGo("get")}>
+                      {t("panel.guide.own_go", { defaultValue: "导入自己的" })}
+                    </Button>
+                  </p>
+                )}
+              </div>
+            </li>
+            <li className={stepClass(hasImages, false)}>
+              {stepNum(2, hasImages)}
+              <div className="sticker-step-body">
+                <h3 className="sticker-section-title">
+                  {t("panel.guide.use", { name, defaultValue: "下完自动让{name}用上" })}
+                </h3>
+                <p className="sticker-muted">
+                  {t("panel.guide.use_hint", {
+                    defaultValue: "第一套表情包下好就直接用，不用自己设置。以后可以在图库里换成别的。",
+                  })}
+                </p>
+              </div>
+            </li>
+            <li className={stepClass(hasImages && !!state.enabled, hasImages)}>
+              {stepNum(3, hasImages && !!state.enabled)}
+              <div className="sticker-step-body">
+                <h3 className="sticker-section-title">
+                  {t("panel.guide.chat", { defaultValue: "打开开关，去聊天里试试" })}
+                </h3>
+                <div className="sticker-todo-actions">
+                  {!state.enabled && props.onEnable ? (
+                    <Button tone="primary" disabled={!!props.disabled} onClick={() => { props.onEnable?.(); }}>
+                      {t("panel.guide.enable", { name, defaultValue: "让{name}发表情包" })}
+                    </Button>
+                  ) : null}
+                  {hasImages && state.enabled && health.canTest ? (
+                    <Button disabled={!!props.disabled || testing} onClick={() => { testSelection(); }}>
+                      {testing
+                        ? t("panel.overview.testing", { defaultValue: "测试中…" })
+                        : t("actions.test_selection.label", { defaultValue: "测试选图" })}
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+            </li>
+          </ol>
+        </section>
+      ) : null}
       <div className="sticker-stats">
         <div className="sticker-stat">
           <span className="sticker-stat-label">{t("panel.overview.selection", { defaultValue: "选图" })}</span>
@@ -204,7 +299,8 @@ export function OverviewPage(props: {
         onGoSettings={props.onGoSettings}
       />
 
-      <section className="sticker-block">
+      {/* 引导在场时，空的“需要处理 / 最近发出”只会和引导打架（“一切正常”），先不显示 */}
+      {guide && !todo.length ? null : <section className="sticker-block">
         <div className="sticker-block-head">
           <h2 className="sticker-section-title">{t("panel.overview.todo", { defaultValue: "需要处理" })}</h2>
         </div>
@@ -220,9 +316,9 @@ export function OverviewPage(props: {
         ) : (
           <p className="sticker-muted">{t("panel.overview.todo.none", { defaultValue: "一切正常，没有要处理的事。" })}</p>
         )}
-      </section>
+      </section>}
 
-      <section className="sticker-block">
+      {guide && !recent.length ? null : <section className="sticker-block">
         <div className="sticker-block-head">
           <h2 className="sticker-section-title">{t("panel.overview.recent", { defaultValue: "最近发出" })}</h2>
           <span className="sticker-muted">
@@ -243,7 +339,7 @@ export function OverviewPage(props: {
         ) : (
           <p className="sticker-muted">{t("panel.overview.recent_none", { defaultValue: "还没有发过图。" })}</p>
         )}
-      </section>
+      </section>}
     </div>
   );
 }

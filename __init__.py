@@ -2426,7 +2426,23 @@ class StickerManagerPlugin(NekoPluginBase):
         if report.get("delivery"):
             summary["delivery"] = report["delivery"]
         summary["label_queued"] = self._queue_imported(since)
+        activated = await asyncio.to_thread(self._adopt_pack_zone, report.get("zones") or [])
+        if activated:
+            summary["activated"] = activated
         return summary
+
+    def _adopt_pack_zone(self, zone_names: list[str]) -> str:
+        """市场下完一套：猫娘正在用的区里还没有一张能用的图时，直接让她用这套（新手不用懂“使用区”）；
+        已经在用别的区就不动，面板卡片上给“让猫娘用这套”。返回切过去的区名，没切回空串。"""
+        if not zone_names or self._library.usable_in_zone(self._library.active_zone()):
+            return ""
+        by_name = {str(zone["name"]): str(zone["id"]) for zone in self._library.zones()}
+        for name in zone_names:
+            zone_id = by_name.get(str(name))
+            if zone_id and self._library.usable_in_zone(zone_id):
+                ok, _ = self._library.activate_zone(zone_id)
+                return str(name) if ok else ""
+        return ""
 
     @ui.action(
         id="market_list",

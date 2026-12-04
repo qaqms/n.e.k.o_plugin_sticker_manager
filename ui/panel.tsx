@@ -60,7 +60,12 @@ const PANEL_STYLES = `
 .sticker-navbar { display:flex; align-items:center; flex-wrap:wrap; gap:4px 16px; border-bottom:1px solid var(--border); }
 .sticker-navbar .sticker-nav.neko-segmented { width:auto; flex:1 1 auto; border-bottom:0; }
 .sticker-navbar .sticker-header-status { margin-left:auto; padding:6px 0; }
+.sticker-get-page { display:grid; gap:18px; min-width:0; }
+.sticker-get-page .sticker-import-page { max-width:none; }
 .sticker-market-page { display:flex; flex-direction:column; gap:12px; }
+.sticker-market-page.is-compact .sticker-market-list { grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:8px; }
+.sticker-market-page.is-compact .sticker-market-card { padding:10px; }
+.sticker-market-page.is-compact .sticker-market-cover { width:64px; height:64px; }
 .sticker-market-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; }
 .sticker-market-hint,.sticker-market-via { margin:4px 0 0; font-size:12px; color:var(--muted); }
 .sticker-market-note { margin:0; font-size:13px; }
@@ -219,6 +224,11 @@ const PANEL_STYLES = `
 /* import */
 .sticker-import-page { display:grid; gap:16px; max-width:760px; min-width:0; }
 .sticker-steps { list-style:none; margin:0; padding:0; display:grid; gap:12px; min-width:0; }
+.sticker-guide { display:grid; gap:12px; min-width:0; }
+.sticker-guide-title { margin:0; font-size:17px; line-height:1.5; }
+.sticker-step.is-current { border-color:var(--primary); }
+.sticker-step.is-done .sticker-step-num { color:var(--success); }
+.sticker-step.is-done { padding-top:10px; padding-bottom:10px; }
 .sticker-step { display:grid; grid-template-columns:28px minmax(0,1fr); gap:12px; padding:14px 16px; border:1px solid var(--border); border-radius:10px; min-width:0; }
 .sticker-step-num { width:28px; height:28px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:13px; color:var(--primary); background:var(--surface); }
 .sticker-step-body { display:grid; gap:8px; min-width:0; }
@@ -275,9 +285,11 @@ const PANEL_STYLES = `
 }
 `;
 
-const TABS = ["overview", "library", "import", "market", "settings"];
+// 四个页签（2026-12-03 面板改版）：首页 / 图库 / 获取表情包（市场 + 导入自己的）/ 设置。
+// 新手只需要认识“获取表情包”：市场和本地导入是同一件事的两种来源，放一页里。
+const TABS = ["overview", "library", "get", "settings"];
 const TAB_LABELS: Record<string, string> = {
-  overview: "概览", library: "图库", import: "导入", market: "市场", settings: "设置",
+  overview: "首页", library: "图库", get: "获取表情包", settings: "设置",
 };
 
 export default function Panel(props: Surface) {
@@ -298,7 +310,13 @@ export default function Panel(props: Surface) {
   if (Number(size?.width || 0) >= MIN_REAL_WIDTH) lastWidthRef.current = Number(size.width);
   const wide = lastWidthRef.current >= SIDE_DETAIL_MIN_WIDTH;
   const [viewTab, setViewTab] = useState("overview");
-  const market = useMarketModel(props, viewTab === "market");
+  const stickerRows = state.stickers || [];
+  const activeZoneId = String(state.active_zone || "");
+  // 新手引导：猫娘正在用的区里还没有能用的图，或者总开关没开——首页先教“挑一套 → 自动用上 → 打开开关”。
+  // 只有第 1 步还没完成（真要挑包）时首页才去取市场目录；平时打开首页不联网。
+  const hasUsable = stickerRows.some((row) => !row.disabled && String(row.zone || "") === activeZoneId);
+  const onboarding = !hasUsable || !state.enabled;
+  const market = useMarketModel(props, viewTab === "get" || (viewTab === "overview" && !hasUsable));
   const [categoryFilter, setCategoryFilter] = useState("");
   // 图墙分批渲染（2026-12-03）：宿主运行时每次 setState 都整页重新比对，格子越多每次越慢——
   // 先画前 TILE_PAGE 张，滚到底部再接着画；切区/换筛选/改搜索词从头来。
@@ -442,6 +460,13 @@ export default function Panel(props: Surface) {
       setCategoryFilter(filter);
     }
   };
+  const openZone = (zoneId: string) => {
+    setSelecting(false);
+    setCategoryFilter("");
+    lib.setQuery("");
+    setViewTab("library");
+    if (zoneId && zoneId !== view) lib.setViewZone(zoneId);
+  };
   const showFailed = () => {
     const failed = stickers.filter((row) => row.label_state === "failed");
     const inView = failed.some((row) => String(row.zone || "") === view);
@@ -526,7 +551,7 @@ export default function Panel(props: Surface) {
             </span>
           </div>
         </div>
-        {viewTab !== "overview" && !(viewTab === "import" && lib.lastImport) ? (
+        {viewTab !== "overview" && !(viewTab === "get" && lib.lastImport) ? (
           <LabelProgress
             surface={props}
             control={labelControl}
@@ -584,6 +609,10 @@ export default function Panel(props: Surface) {
             onShowMissing={() => goToFilter(lib.activeZone, MISSING_FILTER)}
             onGo={(tab) => setViewTab(tab)}
             onEnable={() => { changeEnabled(true); }}
+            onboarding={onboarding}
+            market={market}
+            onOpenZone={openZone}
+            onActivateZone={(zoneId) => { lib.activateZone(zoneId); }}
             onRefreshFailed={lib.reportRefreshFailure}
             onRefreshRecovered={lib.clearRefreshFailure}
           />
@@ -727,7 +756,22 @@ export default function Panel(props: Surface) {
             </div>
           </div>
         ) : null}
-        {viewTab === "import" ? (
+        {viewTab === "get" ? (
+          <div className="sticker-get-page">
+          <MarketPage
+            surface={props}
+            model={market}
+            disabled={managementBusy}
+            zones={zones}
+            onOpenZone={openZone}
+            onActivateZone={(zoneId) => { lib.activateZone(zoneId); }}
+          />
+          <section className="sticker-block">
+            <div className="sticker-block-head">
+              <h2 className="sticker-section-title">
+                {t("panel.get.own_title", { defaultValue: "导入自己的图片或套图包" })}
+              </h2>
+            </div>
           <ImportPage
             surface={props}
             labelControl={labelControl}
@@ -746,9 +790,8 @@ export default function Panel(props: Surface) {
             onExport={() => { lib.exportPack(); }}
             onRepair={() => { lib.repair(); }}
           />
-        ) : null}
-        {viewTab === "market" ? (
-          <MarketPage surface={props} model={market} disabled={managementBusy} />
+          </section>
+          </div>
         ) : null}
         {viewTab === "settings" ? (
           <div className="sticker-switch-card">

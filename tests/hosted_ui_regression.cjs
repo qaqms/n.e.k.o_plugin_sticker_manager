@@ -1033,7 +1033,7 @@ test("image buttons and named checkboxes are siblings with guarded disabled hand
   assert.equal(opens, 1);
 });
 
-test("overview is the default view and the five tabs switch pages", () => {
+test("home is the default view and the four tabs switch pages", () => {
   const env = environment();
   const Panel = env.load("ui/panel.tsx").default;
   const props = surface();
@@ -1042,15 +1042,18 @@ test("overview is the default view and the five tabs switch pages", () => {
   const navigation = walk(node, (item) => item.type.name === "SegmentedControl")[0];
   assert.equal(navigation.props.value, "overview");
   assert.deepEqual(Array.from(navigation.props.options, (option) => option.value),
-    ["overview", "library", "import", "market", "settings"]);
+    ["overview", "library", "get", "settings"]);
   assert.equal(walk(node, (item) => item.type.name === "OverviewPage").length, 1);
   assert.equal(walk(node, (item) => item.type.name === "CategorySection").length, 0);
   assert.equal(walk(node, (item) => item.type.name === "Card").length, 0);
-  const pages = { library: "CategoryNav", import: "ImportPage", market: "MarketPage", settings: "AwarenessCard" };
-  for (const [tab, component] of Object.entries(pages)) {
+  // 「获取表情包」一页里上面是市场、下面是导入自己的
+  const pages = { library: ["CategoryNav"], get: ["MarketPage", "ImportPage"], settings: ["AwarenessCard"] };
+  for (const [tab, components] of Object.entries(pages)) {
     walk(node, (item) => item.type.name === "SegmentedControl")[0].props.onChange(tab);
     node = runner.render();
-    assert.equal(walk(node, (item) => item.type.name === component).length, 1, tab);
+    for (const component of components) {
+      assert.equal(walk(node, (item) => item.type.name === component).length, 1, `${tab}:${component}`);
+    }
     assert.equal(walk(node, (item) => item.type.name === "OverviewPage").length, 0, tab);
   }
   assert.equal(walk(node, (item) => item.type.name === "AwarenessCard")[0].props.mode, "settings");
@@ -1130,6 +1133,75 @@ test("market cards offer resume and discard for a paused pack and show progress 
   assert.match(text(node), /线路：gitee.com、ghfast.top/);
   assert.equal(button(node, "暂停").props.disabled, false);
   assert.equal(button(node, "更新到 v2").props.disabled, true);
+});
+
+test("installed market cards say whether the pack is in use and can switch to it or open it", () => {
+  const env = environment();
+  const { MarketPage } = env.load("ui/components/market_page.tsx");
+  const props = surface();
+  const used = [];
+  const model = {
+    packs: [
+      { id: "one", name: "One", version: 1, bytes: 1000, status: "installed" },
+      { id: "two", name: "包二", zone: "Two", version: 1, bytes: 1000, status: "installed" },
+      { id: "gone", name: "Gone", version: 1, bytes: 1000, status: "installed" },
+    ],
+    via: "", loading: false, loaded: true, error: "", note: "", busy: "", job: null,
+    refresh() {}, install() {}, pause() {}, discard() {},
+  };
+  const zones = [{ id: "z1", name: "One", active: true }, { id: "z2", name: "Two", active: false }];
+  const node = env.runner(() => MarketPage({
+    surface: props, model, zones,
+    onActivateZone: (id) => used.push(["use", id]),
+    onOpenZone: (id) => used.push(["open", id]),
+  })).render();
+  const badges = walk(node, (item) => item.type.name === "StatusBadge").map((item) => item.props.label);
+  assert.deepEqual(badges, ["猫娘正在用", "已安装"]); // 区被删掉的包只说已安装
+  button(node, "让猫娘用这套").props.onClick();
+  const opens = walk(node, (item) => item.type.name === "Button" && text(item) === "去图库看看");
+  assert.equal(opens.length, 2);
+  opens[1].props.onClick();
+  assert.deepEqual(used.map((a) => a.join(":")), ["use:z2", "open:z2"]);
+});
+
+test("home shows the three-step guide until the active zone has usable stickers and the switch is on", async () => {
+  const calls = [];
+  const env = environment();
+  const Panel = env.load("ui/panel.tsx").default;
+  const Overview = env.load("ui/components/overview.tsx").OverviewPage;
+  const props = surface(async (action) => {
+    calls.push(action);
+    if (action === "market_list") return { result: { packs: [], via: "x", job: null } };
+    return { result: {} };
+  });
+  props.state.stickers = props.state.stickers.filter((row) => row.zone !== "z1");
+  const runner = env.runner(() => Panel(props));
+  let node = runner.render();
+  await settle();
+  node = runner.render();
+  let overviewProps = walk(node, (item) => item.type.name === "OverviewPage")[0].props;
+  assert.equal(overviewProps.onboarding, true);
+  let page = env.runner(() => Overview(overviewProps)).render();
+  assert.match(text(page), /三步让猫娘在聊天里发表情包/);
+  assert.equal(walk(page, (item) => item.type.name === "MarketPage").length, 1);
+  assert.deepEqual(calls, ["market_list"]); // 第 1 步要挑包时首页才取目录
+  // 有了能用的图但开关没开：引导还在，第 1 步收起，第 3 步给打开按钮
+  props.state.stickers.push({ id: "s9", zone: "z1", group: "g1", desc: "新图" });
+  node = runner.render();
+  overviewProps = walk(node, (item) => item.type.name === "OverviewPage")[0].props;
+  page = env.runner(() => Overview(overviewProps)).render();
+  assert.equal(walk(page, (item) => item.type.name === "MarketPage").length, 0);
+  assert.match(text(page), /有 1 张可用的图/);
+  assert.ok(button(page, "让猫娘发表情包"));
+  // 开关也开了：引导消失
+  props.state.enabled = true;
+  node = runner.render();
+  overviewProps = walk(node, (item) => item.type.name === "OverviewPage")[0].props;
+  assert.equal(overviewProps.onboarding, false);
+  page = env.runner(() => Overview(overviewProps)).render();
+  assert.doesNotMatch(text(page), /三步让/);
+  await settle();
+  assert.deepEqual(calls, ["market_list"]);
 });
 
 test("overview counts undescribed stickers and opens the missing filter in the library", () => {

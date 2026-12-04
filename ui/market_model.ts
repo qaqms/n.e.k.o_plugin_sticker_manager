@@ -76,12 +76,18 @@ export function useMarketModel(surface: Surface, active: boolean) {
     if (next && previous && isRunning(previous) && !isRunning(next)) {
       if (next.state === "done") {
         const s = next.summary || {};
-        setNote(t("panel.market.done", {
-          name: next.name,
-          imported: s.imported ?? 0,
-          duplicates: s.duplicates ?? 0,
-          defaultValue: "「{name}」已导入：收进 {imported} 张，重复跳过 {duplicates} 张",
-        }));
+        setNote(s.activated
+          ? t("panel.market.done_activated", {
+              name: next.name,
+              imported: s.imported ?? 0,
+              defaultValue: "「{name}」已导入 {imported} 张，猫娘现在就用这套",
+            })
+          : t("panel.market.done", {
+              name: next.name,
+              imported: s.imported ?? 0,
+              duplicates: s.duplicates ?? 0,
+              defaultValue: "「{name}」已导入：收进 {imported} 张，重复跳过 {duplicates} 张",
+            }));
         surface.api.refresh().catch(() => undefined);
       } else if (next.state === "error") {
         setNote(t("panel.market.failed", {

@@ -1,9 +1,11 @@
-// 表情包市场页（2026-12-03）：公开目录里的套图包，一键下载导入。
+// 表情包市场（2026-12-03）：公开目录里的套图包，一键下载导入。
 // 一张卡 = 封面 + 名字/简介 + 张数·分类·体积 + 状态按钮；正在下的那张卡带进度条、速度、所用线路。
+// 装好以后卡片原地变成“猫娘正在用 / 让猫娘用这套 / 去图库看看”，不用再去别处找它进了哪个区。
+// 「获取表情包」页整页用；首页新手引导里用 compact（不带标题说明，只列卡片）。
 import { Button, StatusBadge } from "@neko/plugin-ui";
 import { formatBytes, isRunning } from "../market_model";
 import type { MarketModel, MarketPack } from "../market_model";
-import type { Surface } from "../shared";
+import type { Surface, ZoneInfo } from "../shared";
 
 const STAGE_LABELS: Record<string, string> = {
   probing: "正在测速选线路…",
@@ -12,12 +14,26 @@ const STAGE_LABELS: Record<string, string> = {
   importing: "下载完成，正在导入…",
 };
 
-export function MarketPage(props: { surface: Surface; model: MarketModel; disabled?: boolean }) {
+export function MarketPage(props: {
+  surface: Surface;
+  model: MarketModel;
+  disabled?: boolean;
+  compact?: boolean;
+  zones?: ZoneInfo[];
+  onOpenZone?: (zoneId: string) => void;
+  onActivateZone?: (zoneId: string) => void;
+}) {
   const t = props.surface.t;
   const m = props.model;
   const job = m.job;
   const anyRunning = isRunning(job);
   const blocked = !!props.disabled || !!m.busy;
+
+  // 包装进了哪个区：按包声明的收藏区名找（没声明就是包名）；用户删掉或改了名就找不到，只显示“已安装”。
+  const zoneOf = (pack: MarketPack) => {
+    const name = pack.zone || pack.name;
+    return (props.zones || []).filter((zone) => zone.name === name)[0] || null;
+  };
 
   const meta = (pack: MarketPack) => [
     pack.count ? t("panel.market.count", { count: pack.count, defaultValue: "{count} 张" }) : "",
@@ -64,7 +80,25 @@ export function MarketPage(props: { surface: Surface; model: MarketModel; disabl
       ];
     }
     if (pack.status === "installed") {
-      return [<StatusBadge key="ok" tone="success" label={t("panel.market.installed", { defaultValue: "已安装" })} />];
+      const zone = zoneOf(pack);
+      if (!zone) {
+        return [<StatusBadge key="ok" tone="success" label={t("panel.market.installed", { defaultValue: "已安装" })} />];
+      }
+      const out = zone.active
+        ? [<StatusBadge key="using" tone="success" label={t("panel.market.in_use", { defaultValue: "猫娘正在用" })} />]
+        : [
+            <Button key="use" tone="primary" disabled={blocked} onClick={() => { props.onActivateZone?.(zone.id); }}>
+              {t("panel.market.use", { defaultValue: "让猫娘用这套" })}
+            </Button>,
+          ];
+      if (props.onOpenZone) {
+        out.push(
+          <Button key="open" disabled={blocked} onClick={() => { props.onOpenZone?.(zone.id); }}>
+            {t("panel.market.open", { defaultValue: "去图库看看" })}
+          </Button>,
+        );
+      }
+      return out;
     }
     const label = pack.status === "update"
       ? t("panel.market.update", { version: pack.version, defaultValue: "更新到 v{version}" })
@@ -90,8 +124,8 @@ export function MarketPage(props: { surface: Surface; model: MarketModel; disabl
   };
 
   return (
-    <div className="sticker-market-page">
-      <div className="sticker-market-head">
+    <div className={`sticker-market-page${props.compact ? " is-compact" : ""}`}>
+      {props.compact ? null : <div className="sticker-market-head">
         <div>
           <h2 className="sticker-section-title">{t("panel.market.title", { defaultValue: "表情包市场" })}</h2>
           <p className="sticker-market-hint">
@@ -105,12 +139,18 @@ export function MarketPage(props: { surface: Surface; model: MarketModel; disabl
             ? t("panel.market.loading", { defaultValue: "正在获取目录…" })
             : t("panel.market.refresh", { defaultValue: "刷新目录" })}
         </Button>
-      </div>
+      </div>}
       {m.note ? <p className="sticker-market-note" role="status">{m.note}</p> : null}
       {m.error ? (
         <p className="sticker-market-error" role="alert">
           {t("panel.market.unreachable", { reason: m.error, defaultValue: "目录没取到：{reason}" })}
         </p>
+      ) : null}
+      {props.compact && m.loading && !m.packs.length ? (
+        <p className="sticker-market-hint">{t("panel.market.loading", { defaultValue: "正在获取目录…" })}</p>
+      ) : null}
+      {props.compact && m.error ? (
+        <Button disabled={m.loading || blocked} onClick={m.refresh}>{t("panel.market.retry", { defaultValue: "重试" })}</Button>
       ) : null}
       {m.loaded && !m.packs.length && !m.error ? (
         <p className="sticker-market-hint">{t("panel.market.empty", { defaultValue: "目录里暂时还没有包。" })}</p>
@@ -124,14 +164,14 @@ export function MarketPage(props: { surface: Surface; model: MarketModel; disabl
             <div className="sticker-market-body">
               <h3 className="sticker-market-name">{pack.name}</h3>
               <span className="sticker-market-meta">{meta(pack)}</span>
-              {pack.desc ? <p className="sticker-market-desc">{pack.desc}</p> : null}
+              {pack.desc && !props.compact ? <p className="sticker-market-desc">{pack.desc}</p> : null}
               {progress(pack)}
               <div className="sticker-market-actions">{actions(pack)}</div>
             </div>
           </article>
         ))}
       </div>
-      {m.via ? (
+      {m.via && !props.compact ? (
         <p className="sticker-market-via">
           {t("panel.market.via", { via: m.via, defaultValue: "目录来源：{via}" })}
         </p>

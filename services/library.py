@@ -488,6 +488,11 @@ class Library:
         ]
 
     @_serialized
+    def usable_in_zone(self, zone_id: str) -> int:
+        """这个区里没停用的图有几张（猫娘真能挑的）。"""
+        return sum(1 for s in self._stickers.values() if not s.disabled and self.zone_of_sticker(s) == zone_id)
+
+    @_serialized
     def zone_ids(self) -> set[str]:
         return set(self._zones)
 
