@@ -89,7 +89,7 @@ class TestMixedParts:
 class TestImagePreparation:
     def test_image_preparation_failure_never_submits_caption(self, tmp_path, run_async):
         plugin, host, settings = _setup(tmp_path)
-        big_gif = GIF_BYTES + b"\x00" * (300 * 1024)
+        big_gif = GIF_BYTES + b"\x00" * (400 * 1024)
         sticker, _ = plugin._library.add(data=big_gif, desc="大动图", tags=[])
         result = run_async(
             plugin._sender.send(

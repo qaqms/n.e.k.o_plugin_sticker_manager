@@ -22,12 +22,14 @@ import { CategoryNav, FAILED_FILTER, MISSING_FILTER } from "./components/categor
 import { CategorySection } from "./components/category_section";
 import { FocusCard } from "./components/focus_card";
 import { ImportPage } from "./components/import_page";
+import { MarketPage } from "./components/market_page";
 import { LABEL_POLL_MS, LabelProgress, useLabelControl } from "./components/label_progress";
 import { LabelSettings } from "./components/label_settings";
 import { LibraryToolbar } from "./components/library_toolbar";
 import { OverviewPage } from "./components/overview";
 import { ZoneBar } from "./components/zone_bar";
 import { useLibraryModel } from "./library_model";
+import { useMarketModel } from "./market_model";
 import { useFileDrop } from "./file_drop";
 import { buildSections, callAction, extractCode, needsDescription, selectionHealth, useStableMemo } from "./shared";
 import type { Surface } from "./shared";
@@ -53,8 +55,29 @@ const PANEL_STYLES = `
 .sticker-panel :is(button,summary,input,select):focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
 .sticker-sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
 .sticker-muted { margin:0; font-size:12px; color:var(--muted); line-height:1.6; }
-.sticker-header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px 16px; }
 .sticker-header-status { display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; font-size:12px; color:var(--muted); }
+/* 2026-12-03：总开关从顶部挪进「设置」页，顶部只剩状态，和页签并成一行省出一整行 */
+.sticker-navbar { display:flex; align-items:center; flex-wrap:wrap; gap:4px 16px; border-bottom:1px solid var(--border); }
+.sticker-navbar .sticker-nav.neko-segmented { width:auto; flex:1 1 auto; border-bottom:0; }
+.sticker-navbar .sticker-header-status { margin-left:auto; padding:6px 0; }
+.sticker-market-page { display:flex; flex-direction:column; gap:12px; }
+.sticker-market-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; }
+.sticker-market-hint,.sticker-market-via { margin:4px 0 0; font-size:12px; color:var(--muted); }
+.sticker-market-note { margin:0; font-size:13px; }
+.sticker-market-error { margin:0; font-size:13px; color:var(--danger); }
+.sticker-market-list { display:grid; grid-template-columns:repeat(auto-fill,minmax(320px,1fr)); gap:12px; }
+.sticker-market-card { display:flex; gap:12px; padding:12px; border:1px solid var(--border); border-radius:8px; min-width:0; }
+.sticker-market-cover { flex:none; width:88px; height:88px; border-radius:6px; object-fit:cover; background:var(--surface); }
+.sticker-market-body { display:flex; flex-direction:column; gap:6px; min-width:0; flex:1; }
+.sticker-market-name { margin:0; font-size:15px; }
+.sticker-market-meta,.sticker-market-routes { font-size:12px; color:var(--muted); }
+.sticker-market-desc { margin:0; font-size:13px; line-height:1.5; }
+.sticker-market-progress { display:flex; flex-direction:column; gap:4px; }
+.sticker-market-progress .sticker-label-bar { flex:none; height:8px; }
+.sticker-market-stage { font-size:12px; }
+.sticker-market-actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:auto; }
+.sticker-switch-card { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px 16px; padding:12px 16px; border:1px solid var(--border); border-radius:8px; }
+.sticker-switch-card .sticker-switch-hint { font-size:12px; color:var(--muted); }
 .sticker-nav.neko-segmented { width:100%; display:flex; gap:24px; padding:0; border:0; border-bottom:1px solid var(--border); border-radius:0; background:transparent; overflow-x:auto; }
 .sticker-nav .neko-segmented-button { flex:0 0 auto; border:0; border-bottom:2px solid transparent; border-radius:0; padding:10px 2px; background:transparent; color:var(--muted); font-size:14px; }
 .sticker-nav .neko-segmented-button.is-active { border-bottom-color:var(--primary); background:transparent; color:var(--text); box-shadow:none; }
@@ -252,8 +275,10 @@ const PANEL_STYLES = `
 }
 `;
 
-const TABS = ["overview", "library", "import", "settings"];
-const TAB_LABELS: Record<string, string> = { overview: "概览", library: "图库", import: "导入", settings: "设置" };
+const TABS = ["overview", "library", "import", "market", "settings"];
+const TAB_LABELS: Record<string, string> = {
+  overview: "概览", library: "图库", import: "导入", market: "市场", settings: "设置",
+};
 
 export default function Panel(props: Surface) {
   const state = props.state || {};
@@ -273,6 +298,7 @@ export default function Panel(props: Surface) {
   if (Number(size?.width || 0) >= MIN_REAL_WIDTH) lastWidthRef.current = Number(size.width);
   const wide = lastWidthRef.current >= SIDE_DETAIL_MIN_WIDTH;
   const [viewTab, setViewTab] = useState("overview");
+  const market = useMarketModel(props, viewTab === "market");
   const [categoryFilter, setCategoryFilter] = useState("");
   // 图墙分批渲染（2026-12-03）：宿主运行时每次 setState 都整页重新比对，格子越多每次越慢——
   // 先画前 TILE_PAGE 张，滚到底部再接着画；切区/换筛选/改搜索词从头来。
@@ -470,19 +496,27 @@ export default function Panel(props: Surface) {
           <Alert tone="danger" message={t(`panel.error.${state.error_code}`, { defaultValue: state.error_code })} />
         ) : null}
         {switchNote ? <Alert tone="danger" message={switchNote} /> : null}
-        <div className="sticker-header">
-          <Switch
-            checked={!!state.enabled}
-            disabled={managementBusy}
-            label={state.lanlan
-              ? t("panel.switch.named", { name: state.lanlan, defaultValue: "{name} 发表情包" })
-              : t("panel.switch.compact", { defaultValue: "猫娘发表情包" })}
-            onChange={changeEnabled}
+        <div className="sticker-navbar">
+          <SegmentedControl
+            className="sticker-nav"
+            value={viewTab}
+            disabled={operationBusy}
+            options={TABS.map((value) => ({
+              value,
+              label: t(`panel.view.${value}`, {
+                defaultValue: TAB_LABELS[value] || value,
+              }),
+            }))}
+            onChange={(next: any) => setViewTab(String(next))}
           />
           <div className="sticker-header-status">
             <StatusBadge
-              tone={health.tone === "ok" ? "success" : health.tone === "warn" ? "warning" : "default"}
-              label={`${t("panel.overview.selection", { defaultValue: "选图" })} · ${health.label}`}
+              tone={!state.enabled
+                ? "default"
+                : health.tone === "ok" ? "success" : health.tone === "warn" ? "warning" : "default"}
+              label={state.enabled
+                ? `${t("panel.overview.selection", { defaultValue: "选图" })} · ${health.label}`
+                : t("panel.switch.off_badge", { defaultValue: "发表情包已关闭" })}
             />
             <span>
               {t("panel.zone.current", {
@@ -492,18 +526,6 @@ export default function Panel(props: Surface) {
             </span>
           </div>
         </div>
-        <SegmentedControl
-          className="sticker-nav"
-          value={viewTab}
-          disabled={operationBusy}
-          options={TABS.map((value) => ({
-            value,
-            label: t(`panel.view.${value}`, {
-              defaultValue: TAB_LABELS[value] || value,
-            }),
-          }))}
-          onChange={(next: any) => setViewTab(String(next))}
-        />
         {viewTab !== "overview" && !(viewTab === "import" && lib.lastImport) ? (
           <LabelProgress
             surface={props}
@@ -561,6 +583,7 @@ export default function Panel(props: Surface) {
             onOpenSticker={openFromOverview}
             onShowMissing={() => goToFilter(lib.activeZone, MISSING_FILTER)}
             onGo={(tab) => setViewTab(tab)}
+            onEnable={() => { changeEnabled(true); }}
             onRefreshFailed={lib.reportRefreshFailure}
             onRefreshRecovered={lib.clearRefreshFailure}
           />
@@ -575,14 +598,12 @@ export default function Panel(props: Surface) {
                 activeZone={lib.activeZone}
                 categories={allSections.filter((section) => section.editable).length}
                 pending={managementBusy ? lib.pending || "external" : ""}
-                showRestore={!!(lib.officialInfo?.pack && !lib.officialInfo.zone)}
                 onSwitch={lib.setViewZone}
                 onCreate={lib.createZone}
                 onRename={lib.renameZone}
                 onSetDesc={lib.setZoneDesc}
                 onActivate={lib.activateZone}
                 onRemove={lib.removeZone}
-                onRestore={lib.restoreOfficial}
               />
               <CategoryNav
                 surface={props}
@@ -725,6 +746,24 @@ export default function Panel(props: Surface) {
             onExport={() => { lib.exportPack(); }}
             onRepair={() => { lib.repair(); }}
           />
+        ) : null}
+        {viewTab === "market" ? (
+          <MarketPage surface={props} model={market} disabled={managementBusy} />
+        ) : null}
+        {viewTab === "settings" ? (
+          <div className="sticker-switch-card">
+            <Switch
+              checked={!!state.enabled}
+              disabled={managementBusy}
+              label={state.lanlan
+                ? t("panel.switch.named", { name: state.lanlan, defaultValue: "{name} 发表情包" })
+                : t("panel.switch.compact", { defaultValue: "猫娘发表情包" })}
+              onChange={changeEnabled}
+            />
+            <span className="sticker-switch-hint">
+              {t("panel.switch.hint", { defaultValue: "总开关。关掉后猫娘不看目录也不发图，图库照常整理。" })}
+            </span>
+          </div>
         ) : null}
         {viewTab === "settings" ? (
           <AwarenessCard

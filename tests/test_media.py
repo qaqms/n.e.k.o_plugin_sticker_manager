@@ -28,7 +28,7 @@ def test_detect_animation_flags_and_chunks():
 def test_large_animated_webp_refuses_upload(tmp_path, run_async):
     plugin, host = build_plugin(FakeHostContext(data_root=tmp_path))
     plugin._library.load()
-    data = animated_webp(300 * 1024)
+    data = animated_webp(400 * 1024)
     sticker, error = plugin._library.add(data=data, desc="animation", tags=[])
     assert not error
     result = run_async(plugin._sender.send(
@@ -55,7 +55,7 @@ def test_small_animated_webp_keeps_exact_bytes(tmp_path, run_async):
 def test_explicit_flatten_setting_still_supported(tmp_path, run_async):
     plugin, host = build_plugin(FakeHostContext(data_root=tmp_path))
     plugin._library.load()
-    sticker, error = plugin._library.add(data=animated_webp(300 * 1024), desc="animation", tags=[])
+    sticker, error = plugin._library.add(data=animated_webp(400 * 1024), desc="animation", tags=[])
     assert not error
     result = run_async(plugin._sender.send(
         sticker, lanlan="K", source="panel",

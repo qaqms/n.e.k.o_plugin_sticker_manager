@@ -524,6 +524,61 @@ test("category creation and ZIP upload freeze the browsed target zone", async ()
   assert.match(runner.render().libraryNote, /Two/);
 });
 
+test("a chunk that times out is re-sent with the same seq and the upload completes", async () => {
+  const calls = [];
+  let failures = 1;
+  const props = surface(async (action, args, options) => {
+    calls.push({ action, args, options });
+    if (action === "import_upload_start") return { result: { session: "s", chunk_bytes: 1 } };
+    if (action === "import_upload_chunk" && args.seq === 1 && failures > 0) {
+      failures -= 1;
+      throw new Error("Hosted surface request timed out");
+    }
+    return { result: { imported: 1 } };
+  });
+  const env = environment();
+  const useModel = env.load("ui/library_model.ts").useLibraryModel;
+  const runner = env.runner(() => useModel(props));
+  await runner.render().importZip({ name: "big.zip", size: 3, slice: () => ({}) });
+  const chunks = calls.filter((call) => call.action === "import_upload_chunk");
+  assert.deepEqual(chunks.map((call) => call.args.seq), [0, 1, 1, 2]);
+  assert.ok(chunks.every((call) => call.options && call.options.timeoutMs >= 60000));
+  assert.equal(calls.at(-1).action, "import_upload_finish");
+  assert.equal(calls.some((call) => call.action === "import_upload_abort"), false);
+});
+
+test("a definite chunk rejection is not retried and frees the staged upload", async () => {
+  const calls = [];
+  const props = surface(async (action, args) => {
+    calls.push({ action, args });
+    if (action === "import_upload_start") return { result: { session: "s", chunk_bytes: 1 } };
+    if (action === "import_upload_chunk" && args.seq === 1) {
+      throw new Error("Plugin 'sticker_manager' entry 'import_upload_chunk' execution failed: upload_seq_gap");
+    }
+    return { result: {} };
+  });
+  const env = environment();
+  const useModel = env.load("ui/library_model.ts").useLibraryModel;
+  const runner = env.runner(() => useModel(props));
+  await runner.render().importZip({ name: "big.zip", size: 3, slice: () => ({}) });
+  await settle();
+  assert.deepEqual(calls.filter((call) => call.action === "import_upload_chunk").map((call) => call.args.seq), [0, 1]);
+  assert.equal(calls.at(-1).action, "import_upload_abort");
+  assert.equal(calls.at(-1).args.session, "s");
+  assert.equal(calls.some((call) => call.action === "import_upload_finish"), false);
+});
+
+test("uploadChunk gives up after a bounded number of attempts", async () => {
+  const env = environment();
+  const { uploadChunk } = env.load("ui/library_model.ts");
+  let attempts = 0;
+  const waits = [];
+  const props = surface(async () => { attempts += 1; throw new Error("Hosted surface request timed out"); });
+  await assert.rejects(uploadChunk(props, "s", 0, "AA==", async (ms) => { waits.push(ms); }), /timed out/);
+  assert.equal(attempts, 4);
+  assert.deepEqual(waits, [500, 1000, 1500]);
+});
+
 test("multi-image collection freezes the zone even if the browsing view changes", async () => {
   const calls = [];
   const env = environment();
@@ -978,7 +1033,7 @@ test("image buttons and named checkboxes are siblings with guarded disabled hand
   assert.equal(opens, 1);
 });
 
-test("overview is the default view and the four tabs switch pages", () => {
+test("overview is the default view and the five tabs switch pages", () => {
   const env = environment();
   const Panel = env.load("ui/panel.tsx").default;
   const props = surface();
@@ -987,11 +1042,11 @@ test("overview is the default view and the four tabs switch pages", () => {
   const navigation = walk(node, (item) => item.type.name === "SegmentedControl")[0];
   assert.equal(navigation.props.value, "overview");
   assert.deepEqual(Array.from(navigation.props.options, (option) => option.value),
-    ["overview", "library", "import", "settings"]);
+    ["overview", "library", "import", "market", "settings"]);
   assert.equal(walk(node, (item) => item.type.name === "OverviewPage").length, 1);
   assert.equal(walk(node, (item) => item.type.name === "CategorySection").length, 0);
   assert.equal(walk(node, (item) => item.type.name === "Card").length, 0);
-  const pages = { library: "CategoryNav", import: "ImportPage", settings: "AwarenessCard" };
+  const pages = { library: "CategoryNav", import: "ImportPage", market: "MarketPage", settings: "AwarenessCard" };
   for (const [tab, component] of Object.entries(pages)) {
     walk(node, (item) => item.type.name === "SegmentedControl")[0].props.onChange(tab);
     node = runner.render();
@@ -999,6 +1054,82 @@ test("overview is the default view and the four tabs switch pages", () => {
     assert.equal(walk(node, (item) => item.type.name === "OverviewPage").length, 0, tab);
   }
   assert.equal(walk(node, (item) => item.type.name === "AwarenessCard")[0].props.mode, "settings");
+});
+
+test("the market loads its catalog only when opened, then polls a running download until it is done", async () => {
+  const calls = [];
+  let refreshes = 0;
+  let polls = 0;
+  let lastJob = null;
+  const pack = { id: "official", name: "官方表情包", version: 1, bytes: 1000, count: 190, groups: 22, status: "available", cover: "data:image/webp;base64,AA" };
+  const running = { id: "official", name: "官方表情包", version: 1, state: "downloading", done: 400, total: 1000, speed: 200, routes: ["gitee.com"], error: "", summary: {} };
+  const props = surface(async (action, args) => {
+    calls.push({ action, args });
+    if (action === "market_list") return { result: { packs: [pack], via: "gitee.com", job: lastJob } };
+    if (action === "market_install") return { result: { job: (lastJob = running) } };
+    if (action === "market_status") {
+      polls += 1;
+      lastJob = polls < 2 ? running : { ...running, state: "done", done: 1000, summary: { imported: 190, duplicates: 0 } };
+      return { result: { job: lastJob } };
+    }
+    return { result: {} };
+  });
+  props.api.refresh = async () => { refreshes += 1; };
+  const env = environment();
+  const { useMarketModel, MARKET_POLL_MS } = env.load("ui/market_model.ts");
+  let active = false;
+  const runner = env.runner(() => useMarketModel(props, active));
+  runner.render();
+  await settle();
+  assert.equal(calls.length, 0);
+  active = true;
+  runner.render();
+  await settle();
+  let model = runner.render();
+  assert.deepEqual(calls.map((call) => call.action), ["market_list"]);
+  assert.equal(model.packs[0].id, "official");
+  assert.equal(model.via, "gitee.com");
+  await model.install("official");
+  model = runner.render();
+  assert.equal(calls.at(-1).args.pack, "official");
+  assert.equal(model.job.state, "downloading");
+  for (let i = 0; i < 2; i++) {
+    await new Promise((resolve) => setTimeout(resolve, MARKET_POLL_MS + 50));
+    await settle();
+    model = runner.render();
+  }
+  assert.equal(model.job.state, "done");
+  assert.match(model.note, /收进 190 张/);
+  assert.equal(refreshes, 1);
+  assert.equal(calls.filter((call) => call.action === "market_list").length, 2);
+});
+
+test("market cards offer resume and discard for a paused pack and show progress for the running one", () => {
+  const env = environment();
+  const { MarketPage } = env.load("ui/components/market_page.tsx");
+  const props = surface();
+  const actions = [];
+  const model = {
+    packs: [
+      { id: "a", name: "A", version: 1, bytes: 1000, status: "paused", partial: 250 },
+      { id: "b", name: "B", version: 2, bytes: 1000, status: "update", installed_version: 1 },
+      { id: "c", name: "C", version: 1, bytes: 1000, status: "installed" },
+    ],
+    via: "raw.githubusercontent.com", loading: false, loaded: true, error: "", note: "", busy: "", job: null,
+    refresh() {}, install: (id) => actions.push(["install", id]), pause() {}, discard: (id) => actions.push(["discard", id]),
+  };
+  let node = env.runner(() => MarketPage({ surface: props, model })).render();
+  button(node, "继续下载（已下 25%）").props.onClick();
+  button(node, "删掉已下的").props.onClick();
+  button(node, "更新到 v2").props.onClick();
+  assert.deepEqual(actions.map((a) => a.join(":")), ["install:a", "discard:a", "install:b"]);
+  assert.match(text(node), /已安装|目录来源：raw.githubusercontent.com/);
+  model.job = { id: "a", name: "A", version: 1, state: "downloading", done: 500, total: 1000, speed: 2048, routes: ["gitee.com", "ghfast.top"], error: "", summary: {} };
+  node = env.runner(() => MarketPage({ surface: props, model })).render();
+  assert.match(text(node), /50% · 500 B \/ 1000 B · 2 KB\/s/);
+  assert.match(text(node), /线路：gitee.com、ghfast.top/);
+  assert.equal(button(node, "暂停").props.disabled, false);
+  assert.equal(button(node, "更新到 v2").props.disabled, true);
 });
 
 test("overview counts undescribed stickers and opens the missing filter in the library", () => {
@@ -1309,4 +1440,28 @@ test("the library grid renders tiles in pages and grows on demand", () => {
   node = runner.render();
   assert.equal(section().props.limit, 300);
   assert.equal(walk(node, (item) => item.type.name === "Button" && text(item).startsWith("显示更多")).length, 0);
+});
+
+test("the master switch lives on the settings tab and the overview offers a one-click enable", async () => {
+  const calls = [];
+  const env = environment();
+  const Panel = env.load("ui/panel.tsx").default;
+  const props = surface(async (action, args) => {
+    calls.push({ action, args });
+    return { result: {} };
+  });
+  props.state.enabled = false;
+  props.state.lanlan = "YUI";
+  const runner = env.runner(() => Panel(props));
+  let node = runner.render();
+  const switches = () => walk(node, (item) => item.type.name === "Switch");
+  assert.equal(switches().length, 0);
+  assert.equal(walk(node, (item) => item.type.name === "StatusBadge")[0].props.label, "发表情包已关闭");
+  walk(node, (item) => item.type.name === "OverviewPage")[0].props.onEnable();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.find((c) => c.action === "switch").args.enabled, true);
+  walk(node, (item) => item.type.name === "SegmentedControl")[0].props.onChange("settings");
+  node = runner.render();
+  assert.equal(switches().length, 1);
+  assert.equal(switches()[0].props.label, "YUI 发表情包");
 });

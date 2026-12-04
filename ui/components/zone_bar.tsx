@@ -1,6 +1,6 @@
 // 区标题行（第 2 阶段重排）：图库右侧顶上一行说清“这是哪个区、猫娘在不在用它”。
 // - 正在用的区显示“猫娘正在用”；别的区直接给“让猫娘用这个区”按钮；
-// - 改名、改说明、新建、恢复官方收藏、删除收进“⋯”菜单（就地展开，零覆盖层，陷阱 20）；
+// - 改名、改说明、新建、删除收进“⋯”菜单（就地展开，零覆盖层，陷阱 20）；
 // - 删除区保留 3 秒确认（纯前端闸），确认里摊服务端张数（zone.total，陷阱 22 的对偶）；
 // - 窄屏时左栏的收藏区一节隐藏，这里多出一个区下拉（CSS 控制显隐）。
 import { Button, Inline, Input, Select, Text } from "@neko/plugin-ui";
@@ -14,7 +14,6 @@ export function ZoneBar(props: {
   view: string;
   activeZone: string;
   categories?: number;
-  showRestore?: boolean;
   pending?: string;
   onSwitch?: (zoneId: string) => void;
   onCreate?: (name: string, desc: string) => Promise<boolean>;
@@ -22,7 +21,6 @@ export function ZoneBar(props: {
   onSetDesc?: (zoneId: string, desc: string) => Promise<boolean>;
   onActivate?: (zoneId: string) => Promise<boolean>;
   onRemove?: (zoneId: string, name: string) => Promise<boolean>;
-  onRestore?: () => Promise<boolean>;
 }) {
   const t = props.surface.t;
   const busy = !!props.pending;
@@ -88,7 +86,6 @@ export function ZoneBar(props: {
               categories: props.categories ?? 0,
               defaultValue: "{count} 张 · {categories} 个分类",
             })}
-            {current.builtin ? t("panel.zone.builtin_sub", { defaultValue: " · 随插件自带" }) : ""}
           </span>
         ) : null}
         {live ? (
@@ -140,12 +137,6 @@ export function ZoneBar(props: {
               >
                 {t("panel.zone.new", { defaultValue: "新建收藏区" })}
               </Button>
-              {/* J-2 拍板 P3：官方区不在册且随包官方装在——给一个补救入口（长任务，model 层已配 LONG_CALL）。 */}
-              {props.showRestore ? (
-                <Button disabled={busy} onClick={() => { props.onRestore?.(); }}>
-                  {t("panel.zone.restore_official", { defaultValue: "恢复官方收藏" })}
-                </Button>
-              ) : null}
               {current && props.zones.length > 1 ? (
                 <Button
                   tone="danger"

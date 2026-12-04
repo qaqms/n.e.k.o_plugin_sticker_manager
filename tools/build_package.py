@@ -47,6 +47,7 @@ UI_ENTRIES = (
     "ui/shared.ts",
     "ui/preview.ts",
     "ui/library_model.ts",
+    "ui/market_model.ts",
     "ui/file_drop.ts",
     "ui/components",
 )
@@ -60,7 +61,6 @@ ROOT_FILES = (
     "NOTICE",
     "MEDIA_NOTICE.md",
 )
-OFFICIAL_MANIFEST = "official/official_pack.zip.parts.json"
 _EXCLUDE_NAMES = {"__pycache__", ".ruff_cache", ".pytest_cache"}
 
 
@@ -98,19 +98,7 @@ def collect_plugin_files() -> list[Path]:
             add_dir(target)
         elif target.is_file():
             picked.append(target)
-    official = ROOT / OFFICIAL_MANIFEST
-    keep(official)
-    if not official.is_file():
-        raise ValueError("Missing official archive parts manifest; run tools/split_official_pack.py")
-    manifest = json.loads(official.read_text(encoding="utf-8"))
-    for name in [official.name, *(row["name"] for row in manifest["parts"])]:
-        if Path(name).name != name or not name.startswith("official_pack.zip.") or any(c in name for c in "/\\:"):
-            raise ValueError("Unsafe official archive part name")
-        path = official.parent / name
-        if not path.is_file() or path.stat().st_size > 64 * 1024 * 1024:
-            raise ValueError(f"Missing or oversized official archive part: {name}")
-        if keep(path):
-            picked.append(path)
+    # 2026-12-03：官方表情包不再随插件分发（official/ 只是套图包的源文件，见 tools/export_official_pack.py）。
     return sorted(set(picked), key=lambda p: p.relative_to(ROOT).as_posix())
 
 

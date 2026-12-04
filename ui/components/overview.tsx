@@ -20,6 +20,7 @@ export function OverviewPage(props: {
   onGo: (tab: string) => void;
   onRefreshFailed?: () => void;
   onRefreshRecovered?: () => void;
+  onEnable?: () => void;
 }) {
   const surface = props.surface;
   const t = surface.t;
@@ -96,7 +97,12 @@ export function OverviewPage(props: {
   if (!state.enabled) {
     todo.push({
       key: "off",
-      text: t("panel.overview.todo.off", { defaultValue: "发表情包已关闭，猫娘不会发图。用右上角的开关打开。" }),
+      text: t("panel.overview.todo.off", { defaultValue: "发表情包已关闭，猫娘不会发图。" }),
+      action: props.onEnable ? (
+        <Button tone="primary" disabled={!!props.disabled} onClick={() => { props.onEnable?.(); }}>
+          {t("panel.overview.todo.off_action", { defaultValue: "打开" })}
+        </Button>
+      ) : null,
     });
   }
   if (health.tone === "warn") {

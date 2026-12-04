@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import threading
@@ -26,10 +27,11 @@ from typing import Any, Callable, Concatenate, Iterator, ParamSpec, TypeVar
 from ..core.auto_label import plan_patch
 from ..core.catalog import (
     DEFAULT_ZONE_NAME,
+    DELIVERY_DIRNAME,
+    DELIVERY_MAX_BYTES,
     GROUP_DESC_MAX_CHARS,
     LABEL_MAX_ATTEMPTS,
     MAX_STICKER_BYTES,
-    OFFICIAL_ZONE_NAME,
     UPLOAD_CHUNK_BYTES,
     UPLOAD_MAX_TOTAL_BYTES,
     Sticker,
@@ -41,8 +43,8 @@ from ..core.catalog import (
     normalize_group,
     normalize_zone_name,
 )
-from ..core.labeling import index_by_digest, plan_label_refresh
 from ..core.pack import (
+    PACK_DELIVERY_PREFIX,
     PACK_DIR_PREFIX,
     PACK_MANIFEST_FILENAME,
     PACK_MAX_ENTRIES,
@@ -51,12 +53,10 @@ from ..core.pack import (
     parse_manifest_groups,
     parse_manifest_zone_groups,
     parse_manifest_zones,
-    parse_pack_version,
     safe_member_name,
 )
 from ..core.thumbs import THUMB_CACHE_VERSION, build_thumb, thumb_filename
 from .bundled_pack import open_pack
-from .official_assets import validate_official_assets
 from .pack_io import ManifestLimitError, read_pack_manifest
 
 # v2（v0.11.0 J-1）：顶层新增 zones / active_zone / group_zone 三键（区→分类→图）。
@@ -146,10 +146,11 @@ class Library:
         self._groups: dict[str, dict[str, str]] = {}
         # 区（v0.11.0 J-1）：`_zones` 按插入序就是面板 tab 序；
         # `_active_zone` 是她看世界的唯一窗口（非激活区的分类/图对她整体隐形，陷阱 21 的推广版）。
-        # meta 值形如 {name, desc, builtin?}（J-2 起 builtin 为真才写，旧库形状不变）。
+        # meta 值形如 {name, desc}。（旧版的 builtin 位标「随插件自带的官方区」，官方图拆成独立套图包后不再读写。）
         self._zones: dict[str, dict[str, Any]] = {}
         self._active_zone: str = ""
-        # 官方播种台账（J-2 P2A，拍板 P3：只播一次 + 恢复按钮）：catalog 顶层 `official_seeded`。
+        # 旧版官方播种台账（catalog 顶层 `official_seeded` / `official_pack_version`）：
+        # 官方图已拆成独立套图包，这两个键本版不再用，只原样读进写回——降级回旧版插件时不会再播一遍。
         self._official_seeded = False
         # 已应用的官方包内容版本（v0.13.0 J-3）：0 = 从没刷过标签。
         self._official_pack_version = 0
@@ -204,6 +205,14 @@ class Library:
     def thumbs_dir(self) -> Path:
         """缩略图缓存目录（v0.17.2）。全部由我们生成，按内容指纹命名，可整目录删。"""
         return self._root / THUMB_DIRNAME
+
+    @property
+    def delivery_dir(self) -> Path:
+        """发送用小副本目录（2026-12-03）：`<原图内容指纹>.webp`，只由导入套图包写入。"""
+        return self._root / DELIVERY_DIRNAME
+
+    def _delivery_path(self, digest: str) -> Path:
+        return self.delivery_dir / f"{digest}.webp"
 
     def inbox_files(self) -> list[Path]:
         """收件箱里可见的候选文件（排序稳定；不递归、不碰隐藏项）。"""
@@ -298,9 +307,6 @@ class Library:
                     "name": zone_name,
                     "desc": zone_desc.strip()[:GROUP_DESC_MAX_CHARS] if isinstance(zone_desc, str) else "",
                 }
-                # J-2：builtin 位宽松读（旧库无此键 = 非官方区）；只存真值，假值不占键位。
-                if item.get("builtin"):
-                    meta["builtin"] = True
                 self._zones[zone_id] = meta
             gz_raw = raw.get("group_zone") if isinstance(raw, dict) else None
             if isinstance(gz_raw, dict):
@@ -399,7 +405,6 @@ class Library:
                 },
                 "zones": [
                     {
-                        **({"builtin": True} if meta.get("builtin") else {}),
                         "id": zone_id,
                         "name": meta["name"],
                         "desc": meta["desc"],
@@ -476,7 +481,6 @@ class Library:
                 "id": zone_id,
                 "name": meta["name"],
                 "desc": meta["desc"],
-                "builtin": bool(meta.get("builtin")),
                 "active": zone_id == self._active_zone,
                 "total": counts.get(zone_id, 0),
             }
@@ -629,229 +633,8 @@ class Library:
         return True, "", len(victims)
 
     # ------------------------------------------------------------------
-    # 官方区播种（v0.12.0 J-2 P2A：完全内置 + 只播一次 + 恢复按钮）
-    # ------------------------------------------------------------------
-
-    @_serialized
-    def official_seeded(self) -> bool:
-        """播种台账（catalog 顶层 `official_seeded`）：封过盘就不再自动重播。"""
-        return self._official_seeded
-
-    @_serialized
-    def official_zone(self) -> str:
-        """官方区 id：`builtin` 位优先，其次同名收编（主人手建的「官方」区）；都没有回空串。
-
-        真身尺是 builtin 位——收编那次就地补打；改名后靠位不靠名。
-        """
-        for zone_id, meta in self._zones.items():
-            if meta.get("builtin"):
-                return zone_id
-        for zone_id, meta in self._zones.items():
-            if meta["name"] == OFFICIAL_ZONE_NAME:
-                return zone_id
-        return ""
-
-    @_serialized
-    def seed_official(self, pack_path: Path, *, force: bool = False) -> dict[str, Any]:
-        """把内置官方包收进官方区；回 {status, zone?, imported/duplicates/rejected/failed, refresh}。
-
-        尺（拍板 P2A/P3，全部可重放）：
-        - 只播一次：`official_seeded` 在册且非 force → status=already，**不再进图**；
-          但仍然走一次标签刷新（J-3）——包更新的是"这张图是什么"，不是"图进没进来"；
-        - force（恢复按钮）跳台账但照样吃指纹查重，不会重入重图；
-        - 同名收编：有同名区就直接收编它（补打 builtin 位）而不是造重名区；
-        - 不抢台：播种前全库有图 → 激活区不动；只有空库（新装态）才默认激活官方区；
-        - 台账只在包干净（rejected+failed=0）时盖：半截/坏包下拍重试，幂等不重入；
-        - 入库走 `import_pack` 全套尺（魔数/查重/原子写盘/zip-slip 免疫），不造第二条入库路。
-        """
-        loaded = self.load()
-        if not loaded.ok:
-            return {"status": "io", "error": loaded.code or ERR_IO}
-        if self._official_seeded and not force:
-            return {"status": "already", "refresh": self.refresh_official_labels(pack_path)}
-        try:
-            validate_official_assets(pack_path)
-        except Exception:
-            return {"status": "invalid_assets", "error": "official_pack_validation"}
-        if force and self._official_pack_version:
-            try:
-                with open_pack(pack_path) as pack:
-                    version = parse_pack_version(json.loads(read_pack_manifest(pack)))
-            except Exception:
-                version = 0
-            if 0 < version < self._official_pack_version:
-                return {"status": "invalid_assets", "error": "official_pack_older"}
-        zone_id = self.official_zone()
-        created = False
-        if zone_id:
-            if not self._zones[zone_id].get("builtin"):
-                self._zones[zone_id] = {**self._zones[zone_id], "builtin": True}
-                self.save()
-        else:
-            zone_id, error = self.create_zone(OFFICIAL_ZONE_NAME, "")
-            if error:
-                return {"status": "io", "error": error}
-            created = True
-            self._zones[zone_id] = {**self._zones[zone_id], "builtin": True}
-            self.save()
-        fresh_library = self.count() == 0
-        upgraded = self.refresh_official_labels(pack_path) if force else None
-        if upgraded and upgraded["status"] in {"io", "invalid_assets"}:
-            return upgraded
-        summary = self.import_pack(pack_path, zone=zone_id, honor_pack_zones=False)
-        if summary["rejected"] == 0 and summary["failed"] == 0:
-            self._official_seeded = True
-            self.save()
-        if fresh_library and (summary["imported"] + summary["duplicates"]) > 0:
-            # 新装语义：官方区就是她的默认世界；空库 force 恢复同样适用（合法的偏好默认）。
-            self.activate_zone(zone_id)
-        status = "restored" if force else "seeded"
-        self._log(
-            "official seed: status={} zone={} imported={} duplicates={} rejected={} failed={}".format(
-                status, zone_id, summary["imported"], summary["duplicates"], summary["rejected"], summary["failed"]
-            )
-        )
-        return {
-            "status": status,
-            "zone": zone_id,
-            "created": created,
-            "refresh": upgraded if upgraded and upgraded["status"] == "refreshed" else self.refresh_official_labels(pack_path),
-            **summary,
-        }
-
-    @_serialized
-    def official_pack_version(self) -> int:
-        """已应用的官方包内容版本（catalog 顶层 `official_pack_version`）；0 = 从没刷过。"""
-        return self._official_pack_version
-
-    @_serialized
-    def refresh_official_labels(self, pack_path: Path) -> dict[str, Any]:
-        """官方包标签下发尺（v0.13.0 J-3）：包比库新时，按内容指纹把**官方区条目**的文本刷成包里的。
-
-        补的是 J-2 留的洞：`import_pack` 对同指纹只计 duplicates 就跳过，`official_seeded`
-        又是一次性台账——所以重打的官方包带着新分类/新梗义进来时，老装机一张也不会变。
-        判断全在 `core/labeling.py`（纯函数，逐条钉死），这里只管 IO。
-
-        只碰官方区现有条目，主人编辑过的字段让位、分类说明只补缺。包显式携带
-        legacy_sha256 时可替换旧版图片；保持 id/启停/使用台账，不补回主动删除的图。
-        图片先以新路径发布，catalog 原子保存成功后清旧图；失败回退内存与新文件。
-        status：no_pack（没有官方区）/ unreadable（包读不出）/ no_version（包不带版本尺，
-        主人自打的包与 export_pack 产物都算）/ current（不比库里新，什么都不做）/
-        refreshed / io（写盘失败：版本不盖章，下次启动自然重试）。
-        """
-        zone_id = self.official_zone()
-        if not zone_id or not self._zones[zone_id].get("builtin"):
-            return {"status": "no_pack"}
-        try:
-            with open_pack(pack_path) as pack:
-                raw = json.loads(read_pack_manifest(pack).decode("utf-8"))
-        except Exception:
-            return {"status": "unreadable"}
-        version = parse_pack_version(raw)
-        if version <= 0:
-            return {"status": "no_version"}
-        if version <= self._official_pack_version:
-            return {"status": "current", "version": version}
-        try:
-            validate_official_assets(pack_path)
-        except Exception:
-            return {"status": "invalid_assets", "error": "official_pack_validation"}
-        entries = parse_manifest(raw)
-        official = [s for s in self._stickers.values() if self.zone_of_sticker(s) == zone_id]
-        index = index_by_digest(entries)
-        images: dict[str, tuple[str, str, bytes]] = {}
-        try:
-            with open_pack(pack_path) as pack:
-                for sticker in official:
-                    entry = index.get(sticker.sha256)
-                    if entry is None or entry.sha256 == sticker.sha256:
-                        continue
-                    info = pack.getinfo(PACK_DIR_PREFIX + entry.file)
-                    if info.file_size <= 0 or info.file_size > MAX_STICKER_BYTES:
-                        return {"status": "invalid_assets", "error": "image_size"}
-                    data = pack.read(info)
-                    detected = detect_image_format(data)
-                    if detected is None or content_sha256(data) != entry.sha256:
-                        return {"status": "invalid_assets", "error": "image_digest_or_format"}
-                    filename = f"{sticker.id}-{entry.sha256}.{detected[0]}"
-                    if (self.stickers_dir / filename).resolve().parent != self.stickers_dir.resolve():
-                        return {"status": "invalid_assets", "error": "image_path"}
-                    images[sticker.id] = (filename, entry.sha256, data)
-        except Exception:
-            return {"status": "invalid_assets", "error": "image_unreadable"}
-        plan = plan_label_refresh(
-            official,
-            entries,
-            self._groups.get(zone_id, {}),
-            parse_manifest_groups(raw),
-        )
-        old_stickers = dict(self._stickers)
-        old_groups = {z: dict(bucket) for z, bucket in self._groups.items()}
-        created: list[Path] = []
-        # Publish different filenames first; the old catalog remains usable if interrupted.
-        try:
-            self.stickers_dir.mkdir(parents=True, exist_ok=True)
-            for sticker_id, (filename, digest, data) in images.items():
-                target = self.stickers_dir / filename
-                if not target.exists():
-                    created.append(target)
-                temporary = target.with_suffix(target.suffix + ".tmp")
-                try:
-                    temporary.write_bytes(data)
-                    temporary.replace(target)
-                finally:
-                    temporary.unlink(missing_ok=True)
-                self._stickers[sticker_id] = replace(self._stickers[sticker_id], file=filename, sha256=digest)
-        except Exception:
-            self._stickers = old_stickers
-            self._discard_upgrade_files(created)
-            return {"status": "io", "error": ERR_IO}
-        for sticker_id, patch in plan.patches:
-            self._stickers[sticker_id] = replace(self._stickers[sticker_id], **patch)
-        # 包里的新分类随图住进官方区（v4 起分类按区独立，图上的 zone 不变即可）；说明只补缺。
-        self._groups.setdefault(zone_id, {}).update(plan.group_descs)
-        previous = self._official_pack_version
-        self._official_pack_version = version
-        saved = self.save()
-        if not saved.ok:
-            self._official_pack_version = previous
-            self._stickers = old_stickers
-            self._groups = old_groups
-            self._discard_upgrade_files(created)
-            return {"status": "io", "error": saved.code}
-        referenced = {s.file for s in self._stickers.values()}
-        self._discard_upgrade_files([
-            self.image_path(old_stickers[sticker_id])
-            for sticker_id in images
-            if old_stickers[sticker_id].file not in referenced
-        ])
-        self._log(
-            "official labels refreshed: version={} refreshed={} skipped_edited={} unmatched={} groups={} images_updated={}".format(
-                version, plan.refreshed, plan.skipped_edited, plan.unmatched, len(plan.group_descs), len(images)
-            )
-        )
-        return {
-            "status": "refreshed",
-            "version": version,
-            "refreshed": plan.refreshed,
-            "images_updated": len(images),
-            "skipped_edited": plan.skipped_edited,
-            "unmatched": plan.unmatched,
-            "groups": len(plan.group_descs),
-        }
-
-    # ------------------------------------------------------------------
     # 分组说明（v0.7.0 轮 F）
     # ------------------------------------------------------------------
-
-    def _discard_upgrade_files(self, paths: list[Path]) -> None:
-        for path in paths:
-            try:
-                if path.resolve().parent != self.stickers_dir.resolve():
-                    continue
-                path.unlink(missing_ok=True)
-            except OSError:
-                self._log(f"official asset cleanup deferred: {path.name}")
 
     @_serialized
     def group_descs(self, zone: str = "") -> dict[str, str]:
@@ -1047,6 +830,57 @@ class Library:
             except Exception:  # noqa: BLE001
                 pass
         return blob
+
+    def delivery_for(self, sticker: Sticker) -> bytes | None:
+        """这张图的发送用小副本（WebP）；没有、读不动或已不是 WebP 都回 None，调用方照常发原图。"""
+        if not sticker.sha256:
+            return None
+        try:
+            data = self._delivery_path(sticker.sha256).read_bytes()
+        except OSError:
+            return None
+        if not 0 < len(data) <= DELIVERY_MAX_BYTES or detect_image_format(data) != ("webp", "image/webp"):
+            return None
+        return data
+
+    def has_delivery(self, sticker: Sticker) -> bool:
+        return bool(sticker.sha256) and self._delivery_path(sticker.sha256).is_file()
+
+    def _attach_delivery(self, pack: Any, entry: Any, digest: str) -> bool:
+        """把包里这张图的发送副本存进库（按原图指纹）；已有就不动。回是否新存了一份。
+
+        副本只认 WebP、不超过 DELIVERY_MAX_BYTES、声明了指纹就必须对得上——任何一条不满足都只是
+        "这张没有副本"，不影响图本身入库。
+        """
+        if entry is None or not entry.delivery_file or not digest:
+            return False
+        path = self._delivery_path(digest)
+        if path.is_file():
+            return False
+        try:
+            info = pack.getinfo(PACK_DELIVERY_PREFIX + entry.delivery_file)
+            if info.is_dir() or not 0 < info.file_size <= DELIVERY_MAX_BYTES:
+                return False
+            data = pack.read(info)
+        except Exception:  # noqa: BLE001 - 副本缺了或读不动：图照收，只是没副本
+            return False
+        if detect_image_format(data) != ("webp", "image/webp"):
+            return False
+        if entry.delivery_sha256 and content_sha256(data) != entry.delivery_sha256:
+            return False
+        tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
+        try:
+            self.delivery_dir.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        except Exception:  # noqa: BLE001
+            self._log("delivery copy write failed")
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        return True
 
     def thumbs_for(self, stickers: list[Sticker], *, workers: int = 4) -> dict[str, bytes | None]:
         """一批图的缩略图（面板图墙批量取图用）：缓存命中的直接读，没缓存的几条线程并行现做。
@@ -1525,9 +1359,28 @@ class Library:
                         self._log(f"thumb purge failed: {candidate.name}")
         except Exception:
             self._log("thumb scan failed")
+        # 发送副本同理：只认 `<64 位十六进制>.webp`，失主的回收。
+        purged_delivery = 0
+        wanted_delivery = {f"{s.sha256}.webp" for s in self._stickers.values() if s.sha256}
+        try:
+            if self.delivery_dir.is_dir():
+                for candidate in self.delivery_dir.iterdir():
+                    stem = candidate.name[:-5] if candidate.name.endswith(".webp") else ""
+                    if not candidate.is_file() or len(stem) != 64 or candidate.name in wanted_delivery:
+                        continue
+                    if any(c not in "0123456789abcdef" for c in stem):
+                        continue
+                    try:
+                        candidate.unlink()
+                        purged_delivery += 1
+                        purged_files += 1
+                    except Exception:
+                        self._log(f"delivery purge failed: {candidate.name}")
+        except Exception:
+            self._log("delivery scan failed")
         self._log(
             f"library repaired: entries_removed={removed_entries} "
-            f"orphans_purged={purged_files} (thumbs={purged_thumbs}) "
+            f"orphans_purged={purged_files} (thumbs={purged_thumbs} delivery={purged_delivery}) "
             f"hashes_backfilled={backfilled}"
         )
         return {
@@ -1588,12 +1441,20 @@ class Library:
                     {"name": meta["name"], "desc": meta["desc"], "groups": dict(self._groups.get(zone_id, {}))}
                     for zone_id, meta in self._zones.items()
                 ]
+                copies: dict[str, tuple[str, str, bytes]] = {}
+                for sticker in included:
+                    copy = self.delivery_for(sticker)
+                    if copy is not None:
+                        copies[sticker.id] = (f"{sticker.sha256}.webp", content_sha256(copy), copy)
                 manifest = build_manifest(
                     included,
                     zones=zone_rows,
                     zone_of=lambda sticker: self._zones[self.zone_of_sticker(sticker)]["name"],
+                    delivery_of=lambda sticker: copies[sticker.id][:2] if sticker.id in copies else None,
                 )
                 pack.writestr(PACK_MANIFEST_FILENAME, json.dumps(manifest, ensure_ascii=False, indent=2))
+                for name, _digest, copy in copies.values():
+                    pack.writestr(f"{PACK_DELIVERY_PREFIX}{name}", copy, compress_type=zipfile.ZIP_STORED)
                 for sticker in included:
                     # png/jpg/gif/webp 本身已压缩，再 deflate 几乎不省空间却很费 CPU：图片一律 STORED。
                     pack.write(
@@ -1627,7 +1488,10 @@ class Library:
         有同名区进它，没有就新建（第一张真要入库时才建，整包都是重复图不会留下空区）；
         没声明的图收进 `zone` 指定的区（缺省落激活区）。分类按区独立，包内分类就地登记到图所在的区，
         与别的区同名也不冲突。`report` 给了就填 `zones`（包声明并用到的区名）与 `created_zones`（新建的区名）。
-        `honor_pack_zones=False` 时无视包里的区声明、整包进 `zone`（官方播种用：官方包只进官方区）。
+        `honor_pack_zones=False` 时无视包里的区声明、整包进 `zone`。
+        发送副本：条目带 `delivery_file` 的，图收下或认出是重复图时都把副本按原图指纹存进库——
+        已经导入过的老用户再导一次同一个包，就能给已有的图补上副本。`report["delivery"]` = 新存的副本数。
+        包作者在条目上声明的 `legacy_sha256`（这张图以前的版本）同样算重复，不再收一份。
 
         纪律：
         - **zip-slip**：条目名过 `safe_member_name`（core 层唯一的门），目录/上跳/隐藏一律拒；
@@ -1650,6 +1514,7 @@ class Library:
             return summary
         declared_zones: list[str] = []
         created_zones: list[str] = []
+        delivered = 0
         with pack:
             try:
                 manifest_raw = json.loads(read_pack_manifest(pack).decode("utf-8"))
@@ -1725,11 +1590,19 @@ class Library:
                         (entry.zone if entry is not None and entry.zone else "") or default_zone_name
                         if honor_pack_zones else ""
                     )
-                    if zone_key and self._find_duplicate(content_sha256(data)) is not None:
+                    digest = content_sha256(data)
+                    existing = self._find_duplicate(digest)
+                    if existing is None and entry is not None:
+                        for legacy in entry.legacy_sha256:
+                            existing = self._find_duplicate(legacy)
+                            if existing is not None:
+                                break
+                    if existing is not None:
                         # 先查重再建区：整包重复（重导一遍）不会凭空多出一个空区。
-                        if zone_key not in declared_zones:
+                        if zone_key and zone_key not in declared_zones:
                             declared_zones.append(zone_key)
                         summary["duplicates"] += 1
+                        delivered += self._attach_delivery(pack, entry, existing.sha256 or digest)
                         continue
                     destination = zone_for(zone_key)
                     entry_group = entry.group if entry is not None else ""
@@ -1753,6 +1626,7 @@ class Library:
                     elif sticker is not None:
                         summary["imported"] += 1
                         pending.append(sticker.id)
+                        delivered += self._attach_delivery(pack, entry, sticker.sha256 or digest)
                         if sticker.group:
                             imported_groups.setdefault((destination, sticker.group), zone_key)
                         if len(pending) >= PACK_COMMIT_EVERY:
@@ -1800,11 +1674,13 @@ class Library:
         if report is not None:
             report["zones"] = list(declared_zones)
             report["created_zones"] = [self._zones[zone_id]["name"] for zone_id in created_zones]
+            report["delivery"] = delivered
         self._log(
             "pack ingested: {} imported={imported} duplicates={duplicates} rejected={rejected} failed={failed}".format(
                 path.name, **summary
             )
             + (f" zones={len(declared_zones)} created={len(created_zones)}" if declared_zones else "")
+            + (f" delivery={delivered}" if delivered else "")
         )
         return summary
 
@@ -1936,10 +1812,20 @@ class Library:
 
         回错误码；空串 = 成功。seq 必须连续——面板循环保证；乱序只可能
         是网络重放/并发错乱，宁可作废重选也不能静默拼出一个坏 zip。
+        唯一的例外是**原样重发上一块**（字节一致）：面板那一趟超时后会重试同一块，
+        而这边可能早已写进去了——认作成功、不重写（2026-12-03 实测面板上传中途超时）。
         """
         session = self._uploads.get(sid) if isinstance(sid, str) else None
         if session is None:
             return "upload_session_unknown"
+        if (
+            isinstance(seq, int) and seq == session["seq"] - 1 and len(data) == session.get("last_len")
+            and hashlib.sha256(data).digest() == session.get("last_sha")
+        ):
+            # 面板重发上一块（上次那一趟超时/回包丢了，但这边其实已经写进去了）：
+            # 字节一致就当成功，不重复写——重试才是安全的。
+            session["at"] = time.time()
+            return ""
         if seq != session["seq"]:
             self._drop_upload(sid)
             return "upload_seq_gap"
@@ -1956,7 +1842,16 @@ class Library:
         session["seq"] = session["seq"] + 1
         session["size"] += len(data)
         session["at"] = time.time()
+        session["last_len"] = len(data)
+        session["last_sha"] = hashlib.sha256(data).digest()
         return ""
+
+    def upload_abort(self, sid: Any) -> bool:
+        """面板放弃这次上传（重试也没救回来）：立刻删暂存体，不等 24 小时后的扫尸。"""
+        if not isinstance(sid, str) or sid not in self._uploads:
+            return False
+        self._drop_upload(sid)
+        return True
 
     @_serialized
     def upload_finish(
@@ -2004,6 +1899,8 @@ class Library:
             # 包自带收藏区：告诉面板图实际进了哪些区、哪些是新建的（面板据此提示，不再说“进了当前区”）。
             summary["zones"] = report["zones"]
             summary["created_zones"] = report["created_zones"]
+        if report.get("delivery"):
+            summary["delivery"] = report["delivery"]
         return summary, ""
 
     def _drop_upload(self, sid: str) -> None:

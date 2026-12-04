@@ -159,9 +159,8 @@ def test_runtime_files_match_market_allowlist():
     }
     assert selected == market
     assert "plugin.meta.json" not in selected
-    assert "official/official_pack.zip.parts.json" in selected
-    assert "official/official_pack.zip.part001" in selected
-    assert "official/official_pack.zip" not in selected
+    # 2026-12-03：官方表情包不再随插件分发，official/ 只是独立套图包的源文件。
+    assert not any(name.startswith("official/") for name in selected)
 
 
 def test_collector_leaves_development_and_private_files_out(tmp_path, monkeypatch):
@@ -176,13 +175,9 @@ def test_collector_leaves_development_and_private_files_out(tmp_path, monkeypatc
         path.write_bytes(b"fixture")
     monkeypatch.setattr(builder, "ROOT", tmp_path)
     (tmp_path / "official/official_pack.zip.part001").write_bytes(b"fixture")
-    (tmp_path / "official/official_pack.zip.parts.json").write_text(json.dumps({
-        "parts": [{"name": "official_pack.zip.part001"}],
-    }), encoding="utf-8")
     selected = {path.relative_to(tmp_path).as_posix() for path in builder.collect_plugin_files()}
     assert selected == {
         "__init__.py", "plugin.toml", "core/catalog.py", "services/library.py", "ui/panel.tsx",
-        "official/official_pack.zip.parts.json", "official/official_pack.zip.part001",
     }
 
 

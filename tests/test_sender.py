@@ -44,7 +44,7 @@ class TestSendChannel:
 
     def test_large_image_goes_upload(self, tmp_path, run_async):
         plugin, host, settings, lib = _setup(tmp_path)
-        big = PNG_BYTES + b"\x00" * (300 * 1024)  # 超过 256KiB 内联预算
+        big = PNG_BYTES + b"\x00" * (400 * 1024)  # 超过 360KiB 内联预算
         sticker, _ = lib.add(data=big, desc="大图", tags=[])
         result = run_async(plugin._sender.send(sticker, lanlan="K", settings=settings, source="tool", now=1000.0))
         assert result.ok
@@ -56,7 +56,7 @@ class TestSendChannel:
     def test_gif_over_budget_refused_not_flattened(self, tmp_path, run_async):
         # 动图超过内联预算：宁可不发，也不走上传被压平成 JPEG
         plugin, host, settings, lib = _setup(tmp_path)
-        big_gif = GIF_BYTES + b"\x00" * (300 * 1024)
+        big_gif = GIF_BYTES + b"\x00" * (400 * 1024)
         sticker, _ = lib.add(data=big_gif, desc="大动图", tags=[])
         result = run_async(plugin._sender.send(sticker, lanlan="K", settings=settings, source="tool", now=1000.0))
         assert not result.ok
@@ -138,7 +138,7 @@ class TestGuards:
 
     def test_upload_failure_becomes_too_large(self, tmp_path, run_async):
         plugin, host, settings, lib = _setup(tmp_path)
-        big = PNG_BYTES + b"\x00" * (300 * 1024)
+        big = PNG_BYTES + b"\x00" * (400 * 1024)
         sticker, _ = lib.add(data=big, desc="大图", tags=[])
         host.images.fail = True
         result = run_async(plugin._sender.send(sticker, lanlan="K", settings=settings, source="tool", now=1000.0))
@@ -178,7 +178,7 @@ class TestConcurrentSend:
     @pytest.mark.parametrize("source,force", [("tool", False), ("tool", True), ("panel", False), ("agent", False)])
     def test_same_character_cannot_send_during_upload(self, tmp_path, run_async, source, force):
         plugin, host, settings, lib = _setup(tmp_path, send_overrides={"cooldown_sec": 20.0})
-        sticker, _ = lib.add(data=PNG_BYTES + b"0" * (300 * 1024), desc="large", tags=[])
+        sticker, _ = lib.add(data=PNG_BYTES + b"0" * (400 * 1024), desc="large", tags=[])
 
         async def scenario():
             started, release = asyncio.Event(), asyncio.Event()
@@ -210,7 +210,7 @@ class TestConcurrentSend:
 
     def test_pending_send_does_not_block_another_character(self, tmp_path, run_async):
         plugin, host, settings, lib = _setup(tmp_path)
-        large, _ = lib.add(data=PNG_BYTES + b"0" * (300 * 1024), desc="large", tags=[])
+        large, _ = lib.add(data=PNG_BYTES + b"0" * (400 * 1024), desc="large", tags=[])
         small, _ = lib.add(data=PNG_BYTES, desc="small", tags=[])
 
         async def scenario():
@@ -239,7 +239,7 @@ class TestConcurrentSend:
 
     def test_cancelled_upload_releases_reservation_without_starting_cooldown(self, tmp_path, run_async):
         plugin, host, settings, lib = _setup(tmp_path)
-        sticker, _ = lib.add(data=PNG_BYTES + b"0" * (300 * 1024), desc="large", tags=[])
+        sticker, _ = lib.add(data=PNG_BYTES + b"0" * (400 * 1024), desc="large", tags=[])
 
         async def scenario():
             started = asyncio.Event()
@@ -268,7 +268,7 @@ class TestConcurrentSend:
 
     def test_reservation_is_shared_between_host_threads(self, tmp_path, run_async):
         plugin, host, settings, lib = _setup(tmp_path)
-        large, _ = lib.add(data=PNG_BYTES + b"0" * (300 * 1024), desc="large", tags=[])
+        large, _ = lib.add(data=PNG_BYTES + b"0" * (400 * 1024), desc="large", tags=[])
         small, _ = lib.add(data=PNG_BYTES, desc="small", tags=[])
         started, release = threading.Event(), threading.Event()
 
@@ -295,7 +295,7 @@ class TestConcurrentSend:
 
     def test_upload_failure_releases_reservation(self, tmp_path, run_async):
         plugin, host, settings, lib = _setup(tmp_path)
-        sticker, _ = lib.add(data=PNG_BYTES + b"0" * (300 * 1024), desc="large", tags=[])
+        sticker, _ = lib.add(data=PNG_BYTES + b"0" * (400 * 1024), desc="large", tags=[])
         host.images.fail = True
         assert not run_async(
             plugin._sender.send(sticker, lanlan="K", settings=settings, source="tool", now=1000.0)
@@ -309,7 +309,7 @@ class TestConcurrentSend:
     def test_cooldown_starts_after_upload_finishes(self, tmp_path, run_async, monkeypatch):
 
         plugin, host, settings, lib = _setup(tmp_path, send_overrides={"cooldown_sec": 20.0})
-        sticker, _ = lib.add(data=PNG_BYTES + b"0" * (300 * 1024), desc="large", tags=[])
+        sticker, _ = lib.add(data=PNG_BYTES + b"0" * (400 * 1024), desc="large", tags=[])
         clock = [10.0]
         patch_plugin_clock(monkeypatch, monotonic=lambda: clock[0])
 

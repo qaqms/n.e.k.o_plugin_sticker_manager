@@ -34,8 +34,6 @@ include = [
     "ui/*.ts",
     "ui/*.tsx",
     "ui/components/*.tsx",
-    "official/official_pack.zip.parts.json",
-    "official/official_pack.zip.part[0-9][0-9][0-9]",
 ]
 exclude_dirs = [
     ".github",
@@ -48,6 +46,7 @@ exclude_dirs = [
     ".mypy_cache",
     "node_modules",
     "dist",
+    "official",
     "build",
     "__pycache__",
     "tests",

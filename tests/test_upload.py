@@ -5,7 +5,9 @@
 
 钉的行为：
 - 只认 .zip；带目录形状（/ 或 \\）的名字直接拒、不静默剥皮，绝对路径/点开头同拒。
-- seq 必须从 0 连续；乱序作废整个会话（宁可重选文件，不静默拼出坏 zip）。
+- seq 必须从 0 连续；乱序作废整个会话（宁可重选文件，不静默拼出坏 zip）；
+  唯一例外是字节一致地重发上一块（面板超时重试）——认作成功、不重写。
+- 面板放弃时 abort 立刻删暂存体。
 - 单块与总量上限；写失败作废。
 - finish 走 import_pack 同一把尺；无论成败暂存体都不留（会话是一次性的）。
 - 空会话 finish 回 upload_empty。
@@ -86,6 +88,36 @@ class TestUploadSession:
         assert lib.upload_append(sid, 1, b"xx") == "upload_seq_gap"
         # 作废后连合法 seq 也不接受
         assert lib.upload_append(sid, 0, b"xx") == "upload_session_unknown"
+
+    def test_resent_previous_chunk_is_accepted_once_not_written_twice(self, tmp_path):
+        # 面板那一趟超时后原样重发上一块（2026-12-03 实测）：这边其实已经写进去了。
+        lib = Library(tmp_path / "lib")
+        blob = _make_pack({"a.png": PNG_BYTES, "b.gif": GIF_BYTES})
+        half = len(blob) // 2
+        sid, _ = lib.upload_start("p.zip")
+        assert lib.upload_append(sid, 0, blob[:half]) == ""
+        assert lib.upload_append(sid, 0, blob[:half]) == ""  # 重发：认作成功
+        assert lib.upload_append(sid, 1, blob[half:]) == ""
+        assert lib.upload_append(sid, 1, blob[half:]) == ""
+        summary, error = lib.upload_finish(sid)
+        assert error == "" and summary["imported"] == 2
+
+    def test_resent_chunk_with_different_bytes_still_voids_session(self, tmp_path):
+        lib = Library(tmp_path / "lib")
+        sid, _ = lib.upload_start("p.zip")
+        assert lib.upload_append(sid, 0, b"aa") == ""
+        assert lib.upload_append(sid, 0, b"ab") == "upload_seq_gap"
+        assert lib.upload_append(sid, 1, b"cc") == "upload_session_unknown"
+
+    def test_abort_deletes_the_staged_file(self, tmp_path):
+        lib = Library(tmp_path / "lib")
+        sid, _ = lib.upload_start("p.zip")
+        assert lib.upload_append(sid, 0, b"x" * 1024) == ""
+        assert [p.name for p in lib.uploads_dir.iterdir()] == [f".{sid}.part"]
+        assert lib.upload_abort(sid) is True
+        assert list(lib.uploads_dir.iterdir()) == []
+        assert lib.upload_abort(sid) is False and lib.upload_abort(None) is False
+        assert lib.upload_append(sid, 1, b"x") == "upload_session_unknown"
 
     def test_oversize_total_voids_session(self, tmp_path):
         lib = Library(tmp_path / "lib")
@@ -203,6 +235,17 @@ class TestUploadEntries:
         assert fin.value["imported"] == 1
         listed = run_async(plugin.list_entry(query=""))
         assert listed.value["count"] == 1
+
+    def test_abort_entry(self, tmp_path, run_async):
+        plugin = _plugin(tmp_path)
+        sid = run_async(plugin.import_upload_start_entry(name="pack.zip")).value["session"]
+        b64 = base64.b64encode(b"half a zip").decode("ascii")
+        assert run_async(plugin.import_upload_chunk_entry(session=sid, seq=0, data_base64=b64)).is_ok()
+        assert run_async(plugin.import_upload_chunk_entry(session=sid, seq=0, data_base64=b64)).is_ok()
+        out = run_async(plugin.import_upload_abort_entry(session=sid))
+        assert out.is_ok() and out.value == {"note": "upload_aborted", "dropped": True}
+        assert run_async(plugin.import_upload_abort_entry(session=sid)).value["dropped"] is False
+        assert not [p for p in plugin._library.uploads_dir.iterdir() if p.name.endswith(".part")]
 
     def test_entry_input_guards(self, tmp_path, run_async):
         plugin = _plugin(tmp_path)

@@ -223,9 +223,9 @@ async function main() {
       await page.getByText("需要处理", { exact: true }).first().waitFor();
       await page.locator(".sticker-recent img").first().waitFor();
       await page.getByText("约每 2 轮一张", { exact: true }).waitFor();
-      // The host header already names the plugin; the character rides on the switch.
+      // The host header already names the plugin; the master switch lives on the settings tab.
       assert.equal(await page.locator(".neko-page-title").count(), 0);
-      await page.getByText("YUI 发表情包", { exact: true }).waitFor();
+      assert.equal(await page.getByText("YUI 发表情包", { exact: true }).count(), 0);
       await layout(page);
       await page.screenshot({ path: path.join(output, `${name}-overview.png`), fullPage: true, animations: "disabled" });
       await page.getByRole("button", { name: "测试选图", exact: true }).count();

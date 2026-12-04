@@ -76,10 +76,11 @@ class SendSettings:
     defer_tool_sends: bool = False
     # 生成结束后给前端逐段冒字留的兼容缓冲；不是前端/TTS 完成信号。0 = 不额外等待。
     reply_tail_display_buffer_sec: float = 2.0
-    # 静态图走内联（image data part）的上限。payload 整条限 512 KiB、
-    # base64 膨胀 4/3，这里再留余量给可能的文字 part 与协议封装。
-    # 超过这个尺寸的图改走 ctx.images.upload() 换 URL part。
-    inline_max_bytes: int = 256 * 1024
+    # 普通推送通道内联（image data part）的上限。payload 整条限 512 KiB、
+    # base64 膨胀 4/3（360 KiB → 480 KiB），剩下的留给协议封装；配文是独立消息，不占这里。
+    # 2026-12-03 起默认拉到允许的最大值 360 KiB（原 256 KiB）：表情包尽量发原图、保住画质。
+    # 超过这个尺寸的静态图改走 ctx.images.upload() 换 URL part。
+    inline_max_bytes: int = 360 * 1024
     # GIF 和动画 WebP 刻意不走 upload：宿主会把任何输入归一成 JPEG，
     # 动画会被压平。动图只能内联，超过 inline_max_bytes 就如实拒绝。
     animated_via_upload: bool = False

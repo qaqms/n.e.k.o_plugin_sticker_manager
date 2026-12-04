@@ -8,9 +8,9 @@ import pytest
 from conftest import GIF_BYTES, PNG_BYTES
 from sticker_manager.core.catalog import content_sha256
 from sticker_manager.services.bundled_pack import open_pack
+from test_delivery import make_pack
 from test_host_reply_tail import CONTEXT, send, setup
 from test_media import animated_webp
-from test_official_delivery import make_pack
 
 
 @pytest.mark.parametrize("selector", [{"group": "mixed"}, {"query": "开心"}])
@@ -97,8 +97,8 @@ def test_tail_registration_uses_metadata_updated_during_upload(tmp_path, run_asy
 
 
 @pytest.mark.parametrize("tail_enabled", [True, False])
-@pytest.mark.parametrize("size_kib", [300, 1100])
-def test_official_original_uses_tail_budget_with_variant_for_ordinary_delivery(
+@pytest.mark.parametrize("size_kib", [400, 1100])
+def test_large_original_uses_tail_budget_with_copy_for_ordinary_delivery(
     tmp_path, run_async, tail_enabled, size_kib,
 ):
     plugin, host, client, _ = setup(tmp_path)
@@ -109,10 +109,10 @@ def test_official_original_uses_tail_budget_with_variant_for_ordinary_delivery(
     )
     original = GIF_BYTES + b"x" * (size_kib * 1024)
     variant = animated_webp()
-    pack = make_pack(tmp_path / "official.zip", original, variant)
-    plugin._official_pack_path = lambda: pack
     sticker, error = plugin._library.add(data=original, desc="original", tags=[])
     assert not error
+    plugin._library.import_pack(make_pack(tmp_path / "pack.zip", original, variant))  # 重复图，只补副本
+    assert plugin._library.has_delivery(sticker)
 
     result = run_async(send(plugin, sticker))
     assert result.ok and result.queued is tail_enabled
@@ -154,7 +154,7 @@ def test_tail_original_budget_has_a_bounded_edge(tmp_path, run_async, extra_byte
 @pytest.mark.parametrize("mode", ["old_sdk", "no_context", "agent", "panel"])
 def test_larger_original_budget_is_only_for_supported_tail(tmp_path, run_async, mode):
     plugin, host, client, _ = setup(tmp_path)
-    data = GIF_BYTES + b"x" * (300 * 1024)
+    data = GIF_BYTES + b"x" * (400 * 1024)
     sticker, error = plugin._library.add(data=data, desc="large animation", tags=[])
     assert not error
     if mode == "old_sdk":
@@ -170,8 +170,7 @@ def test_larger_original_budget_is_only_for_supported_tail(tmp_path, run_async, 
 def test_all_bundled_originals_reach_tail_without_reencoding(tmp_path, run_async):
     plugin, host, client, _ = setup(tmp_path, cooldown_sec=0)
     pack = Path(__file__).resolve().parents[1] / "official/official_pack.zip"
-    assert plugin._library.seed_official(pack)["imported"] == 190
-    assert plugin._library.activate_zone(plugin._library.official_zone()) == (True, "")
+    assert plugin._library.import_pack(pack)["imported"] == 190
     with open_pack(pack) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         originals = {

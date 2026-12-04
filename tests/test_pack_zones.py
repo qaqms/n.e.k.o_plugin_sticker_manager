@@ -62,7 +62,7 @@ def test_declared_zone_is_created_and_receives_the_whole_pack(tmp_path):
     assert summary == {"imported": 3, "duplicates": 0, "rejected": 0, "failed": 0}
     zone = _zone_id(library, "官方表情包1号")
     assert zone and zone != home
-    assert report == {"zones": ["官方表情包1号"], "created_zones": ["官方表情包1号"]}
+    assert report == {"zones": ["官方表情包1号"], "created_zones": ["官方表情包1号"], "delivery": 0}
     assert library.active_zone() == home  # 不替她切世界
     assert all(library.zone_of_sticker(s) == zone for s in library.all())
     assert next(z for z in library.zones() if z["id"] == zone)["desc"] == "整理好的 QQ 收藏"
@@ -85,7 +85,7 @@ def test_reimport_counts_duplicates_and_creates_no_second_zone(tmp_path):
 
     assert again == {"imported": 0, "duplicates": 3, "rejected": 0, "failed": 0}
     assert [z["id"] for z in library.zones()] == [z["id"] for z in zones_before]
-    assert report == {"zones": ["官方表情包1号"], "created_zones": []}
+    assert report == {"zones": ["官方表情包1号"], "created_zones": [], "delivery": 0}
 
 
 def test_existing_zone_with_the_same_name_is_reused_and_desc_only_filled_if_empty(tmp_path):

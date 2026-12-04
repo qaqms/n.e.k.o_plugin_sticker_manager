@@ -43,6 +43,9 @@ PACK_MANIFEST_VERSION = 4
 PACK_MANIFEST_FILENAME = "manifest.json"
 # zip 内图片条目的目录前缀。导入时剥掉；导出时必须用同一个。
 PACK_DIR_PREFIX = "stickers/"
+# 发送用小副本的目录前缀（2026-12-03）：条目带 `delivery_file`（+ 可选 `delivery_sha256`），
+# 文件放在 `delivery/<名字>`。只有超过发送预算的动图才需要；没有就照常发原图。
+PACK_DELIVERY_PREFIX = "delivery/"
 # 官方包的内容版本键（v0.13.0 J-3）：随包携带，库记已应用值，包更新时刷官方区标签。
 # 只有官方包写它——`export_pack` 的产物不带（带了就等于拿主人的库当官方库覆写）。
 PACK_VERSION_KEY = "pack_version"
@@ -68,6 +71,9 @@ class PackEntry:
     legacy_sha256: list[str] = field(default_factory=list)
     # 这张图声明要进的收藏区（区名）；空 = 跟包的默认区，包也没声明就落导入时选的区。
     zone: str = ""
+    # 发送用小副本：包内 `delivery/` 下的文件名与它的内容指纹（指纹可缺，缺了只验格式与大小）。
+    delivery_file: str = ""
+    delivery_sha256: str = ""
 
 
 def safe_member_name(name: Any) -> str:
@@ -117,12 +123,21 @@ def pack_entry_from_raw(raw: Any) -> PackEntry | None:
         visible_text=normalize_optional_text(raw.get("visible_text"), limit=VISIBLE_TEXT_MAX_CHARS),
         legacy_sha256=parse_legacy_digests(raw.get("legacy_sha256")),
         zone=normalize_zone_name(raw.get("zone")),
+        delivery_file=safe_member_name(raw.get("delivery_file")),
+        delivery_sha256=_digest_or_empty(raw.get("delivery_sha256")),
     )
+
+
+def _digest_or_empty(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    digest = raw.lower()
+    return digest if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest) else ""
 
 
 
 def parse_legacy_digests(raw: Any) -> list[str]:
-    """Read explicit previous image fingerprints for official asset upgrades."""
+    """包作者声明的"这张图以前的版本"指纹：导入时同样算重复，不再收一份。"""
     if not isinstance(raw, list):
         return []
     out: list[str] = []
@@ -247,12 +262,15 @@ def parse_manifest_groups(raw: Any) -> dict[str, str]:
     return out
 
 
-def sticker_to_manifest_entry(sticker: Sticker, zone_name: str = "") -> dict[str, Any]:
+def sticker_to_manifest_entry(
+    sticker: Sticker, zone_name: str = "", delivery: tuple[str, str] | None = None,
+) -> dict[str, Any]:
     """导出面的一条：只带迁移有意义的字段。
 
     刻意不带 id/added_at/use_count——id 每库自分配，台账是"这个收藏间自己的经历"，
     换间房不该继承（否则导入方的一批假时间会污染"最近爱用"排序）。
     `zone_name` 给了就带上区名（v4），导回去能还原到同名区。
+    `delivery` = (包内副本文件名, 副本指纹)：这张图有发送用小副本时随包带走。
     """
     entry = {
         "file": sticker.file,
@@ -265,6 +283,8 @@ def sticker_to_manifest_entry(sticker: Sticker, zone_name: str = "") -> dict[str
     }
     if zone_name:
         entry["zone"] = zone_name
+    if delivery:
+        entry["delivery_file"], entry["delivery_sha256"] = delivery
     return entry
 
 
@@ -274,6 +294,7 @@ def build_manifest(
     *,
     zones: Iterable[Mapping[str, Any]] | None = None,
     zone_of: Callable[[Sticker], str] | None = None,
+    delivery_of: Callable[[Sticker], tuple[str, str] | None] | None = None,
 ) -> dict[str, Any]:
     """导出包的 manifest.json 形状（轮 F 起随包携带分组说明）。
 
@@ -283,7 +304,10 @@ def build_manifest(
     payload: dict[str, Any] = {
         "version": PACK_MANIFEST_VERSION,
         "app": "sticker_manager",
-        "stickers": [sticker_to_manifest_entry(s, zone_of(s) if zone_of else "") for s in stickers],
+        "stickers": [
+            sticker_to_manifest_entry(s, zone_of(s) if zone_of else "", delivery_of(s) if delivery_of else None)
+            for s in stickers
+        ],
     }
     zone_rows = list(zones or [])
     if zone_rows:

@@ -95,6 +95,22 @@
   Send gates and reminder timing do not change. See
   `docs/eager-frequency-review-20261017.md` for local evidence and limitations.
 
+## Current Pack And Send-Copy Contract (2026-12-03)
+
+- 插件不再内置图片、不再首启播种：`seed_official` / `refresh_official_labels` / `zone_restore_official`、
+  `zones[].builtin`、`OfficialDelivery`、`official_assets` 全部删除。`official/` 分片只是「官方表情包.zip」
+  的源文件（测试与标签维护用），由 `tools/export_official_pack.py` 导出，**不进安装包**。
+  catalog 顶层旧键 `official_seeded` / `official_pack_version` 只原样读进写回（降级回旧版不会再播一遍）。
+- 发送副本是所有套图包的通用能力：条目 `delivery_file`（包内 `delivery/`）+ 可选 `delivery_sha256`，
+  只认 WebP、≤ `DELIVERY_MAX_BYTES`（360KiB）。导入时按**原图内容指纹**存到 `<库>/delivery/<sha>.webp`；
+  认出重复图（含条目声明的 `legacy_sha256`）也补副本——老用户再导一次就补齐。体检回收失主副本，整库导出带副本。
+- 发送顺序：原图 ≤ 当前通道预算 → 永远发原图；只有**动图**超预算才换副本（副本也得 ≤ 预算），
+  否则如实 `sticker_too_large`。普通推送通道宿主上限 512KiB（base64 后），`inline_max_bytes`
+  默认取允许的最大值 360KiB；settings v3 迁移只把仍停在旧默认 262144 的覆盖层升上来。尾发通道 1MiB 不变。
+- 副本生成：`tools/add_delivery_copies.py`（画质优先：先试原尺寸无损——旧官方副本有一部分是无损的，
+  只试有损会让这些图比旧版差；放不下再每档尺寸先试最低质量、放得下二分找最高质量；帧时长必须不变）。
+  阈值 360KiB 以下的不做副本；GIF 不论帧数都算（与 `preserves_animation` 一致）。
+
 ## Current Media And Update Contract (v0.20.18)
 
 Selection update (0.9.8 test, 2026-10-17): standing instructions are compact;
@@ -309,7 +325,7 @@ owner-edit protection. See `docs/intent-selection.md` for details and limits.
   所有写入（建类/收图/导入）落正在看的区。拆区=连带拆全部分类与图（`zone_remove`，服务端 120s 与
   `LONG_CALL` 同尺；最后一个区不许拆），面板确认摊 zone.total + **3 秒防误删闸**（纯前端，
   服务端不装慢；官方区同样可删，J-2 另留「恢复官方收藏」补种口）。
-- **官方区内置（v0.12.0 J-2 P2A，完全内置）**：随包官方收藏 = `official/official_pack.zip`
+- **（2026-12-03 已废止）官方区内置（v0.12.0 J-2 P2A，完全内置）**：随包官方收藏 = `official/official_pack.zip`
   （190 张压后 gif，manifest v3，34.8MiB；尺 `core.catalog.OFFICIAL_PACK_RELPATH`，
   打包/播种/入口三处同源）。`on_startup` 调 `Library.seed_official(pack)`：只播一次
   （顶层 `official_seeded` 台账，**只认布尔真**，脏值当未播）；台账只在包干净（rejected+failed=0）
@@ -454,7 +470,8 @@ owner-edit protection. See `docs/intent-selection.md` for details and limits.
     默认区名「自制区」也是数据不是文案，不走 i18n。
     面板侧的镜像尺：主人可看任意区（viewZone），但写入落当前区——两把尺分开，别“顺手统一”。
 
-24. **官方区的真身是 `builtin` 位，台账只认布尔真**（v0.12.0 J-2）：播种/收编/恢复按钮的判据都
+24. **（2026-12-03 已废止：官方图拆成独立套图包，见 Current Pack And Send-Copy Contract）**
+    **官方区的真身是 `builtin` 位，台账只认布尔真**（v0.12.0 J-2）：播种/收编/恢复按钮的判据都
     从 `Library.official_zone()` 拿（位优先、同名只当收编线索）——**新代码别拿名字当官方区的身份证**
     （主人改完名之后靠位不靠名）；`official_seeded` 与 `builtin` 都是**库数据不是配置**，不碰三处同源；
     台账盖章只在包干净时（半截包下拍重试），播种走 `import_pack` 同一把尺——**别开第二条入库路**；

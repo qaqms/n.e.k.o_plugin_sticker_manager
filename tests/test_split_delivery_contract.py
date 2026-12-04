@@ -210,7 +210,7 @@ def test_image_preparation_failure_sends_neither_caption_nor_image(
     tmp_path, monkeypatch, run_async,
 ):
     plugin, host, sticker, _clock, _log = _setup(
-        tmp_path, monkeypatch, data=GIF_BYTES + b"\0" * (300 * 1024),
+        tmp_path, monkeypatch, data=GIF_BYTES + b"\0" * (400 * 1024),
     )
     result = run_async(_tool(plugin, sticker))
 

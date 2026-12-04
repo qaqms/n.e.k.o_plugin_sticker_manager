@@ -13,7 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 MAX_PART_BYTES = 64 * 1024 * 1024
-MAX_TOTAL_BYTES = 512 * 1024 * 1024
+MAX_TOTAL_BYTES = 1024 * 1024 * 1024  # 与面板直传上限（core.catalog.UPLOAD_MAX_TOTAL_BYTES）一致
 MAX_PARTS = 128
 MAX_MANIFEST_BYTES = 64 * 1024
 _VERIFIED: OrderedDict[tuple, None] = OrderedDict()

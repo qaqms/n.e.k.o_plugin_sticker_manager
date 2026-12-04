@@ -63,7 +63,7 @@ def test_inline_tool_image_preserves_bytes_and_chat_without_read_feedback(tmp_pa
 
 
 def test_uploaded_tool_image_keeps_url_visible_without_read_feedback(tmp_path, run_async):
-    data = PNG_BYTES + b"large" * (70 * 1024)
+    data = PNG_BYTES + b"large" * (80 * 1024)
     plugin, host, sticker = _setup(tmp_path, data=data)
 
     result = run_async(plugin.tool_sticker_send(sticker_id=sticker.id))

@@ -556,7 +556,7 @@ GIF_BYTES = b"GIF89a" + b"\x00" * 64
 WEBP_BYTES = b"RIFF" + (70).to_bytes(4, "little") + b"WEBP" + b"\x00" * 62
 NOT_AN_IMAGE = b"this is definitely not an image"
 
-_STUB_SIZES = {"tiny": 64, "oversize": 300 * 1024}
+_STUB_SIZES = {"tiny": 64, "oversize": 400 * 1024}
 
 
 def sample_image(kind: str = "png", size: int = 64) -> bytes:

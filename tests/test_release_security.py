@@ -15,8 +15,6 @@ from conftest import PNG_BYTES
 from sticker_manager.services import lanlan, local_http, pack_io, tool_watch
 from sticker_manager.services.bundled_pack import open_pack
 from sticker_manager.services.library import Library
-from sticker_manager.services.official_assets import validate_official_assets
-from sticker_manager.services.official_delivery import OfficialDelivery
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -55,17 +53,6 @@ def test_oversized_import_fails_without_bare_fallback_or_catalog_write(tmp_path)
     assert result == {"imported": 0, "duplicates": 0, "rejected": 0, "failed": 1}
     assert library.count() == 0
     assert not (tmp_path / "library/catalog.json").exists()
-
-
-def test_official_paths_also_reject_oversized_manifest(tmp_path):
-    path = _oversized_pack(tmp_path / "large.zip")
-    with pytest.raises(pack_io.ManifestLimitError):
-        validate_official_assets(path)
-    with pytest.raises(pack_io.ManifestLimitError):
-        OfficialDelivery(path).resolve(PNG_BYTES)
-    library = Library(tmp_path / "library")
-    assert library.seed_official(path)["status"] == "invalid_assets"
-    assert not library.official_zone()
 
 
 def test_bad_json_keeps_existing_bare_import_compatibility(tmp_path):

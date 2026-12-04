@@ -27,7 +27,7 @@ def test_migration_overwrites_old_send_settings_once(tmp_path, run_async):
     assert send["probability"] == 0.5 and send["cooldown_sec"] == 0.0
     assert send["every_reply"] is False and send["eagerness"] == "natural"
     assert send["eager_attachment_turns"] == 1
-    assert json.loads((tmp_path / "settings_version.json").read_text(encoding="utf-8"))["version"] == 2
+    assert json.loads((tmp_path / "settings_version.json").read_text(encoding="utf-8"))["version"] == 3
 
     # Owner changes after migration survive later starts.
     host.config.data["sticker_manager"]["send"]["probability"] = 0.8
@@ -76,3 +76,20 @@ def test_set_send_probability_config_failure(tmp_path, run_async):
     host.config.set_error = RuntimeError("boom")
     result = run_async(plugin.set_send_probability_entry(probability=0.2))
     assert not result.is_ok() and str(result.error) == "config_unavailable"
+
+
+def test_v3_raises_only_the_old_default_inline_budget(tmp_path, run_async):
+    plugin, host = _plugin(tmp_path, {**OLD, "inline_max_bytes": 262144})
+    (tmp_path / "settings_version.json").write_text(json.dumps({"version": 2}), encoding="utf-8")
+    run_async(plugin._migrate_send_settings())
+    send = host.config.data["sticker_manager"]["send"]
+    assert send["inline_max_bytes"] == 360 * 1024
+    assert send["probability"] == 1.0  # v2 已经迁过，不再覆盖概率
+    assert json.loads((tmp_path / "settings_version.json").read_text(encoding="utf-8"))["version"] == 3
+
+
+def test_v3_keeps_an_owner_chosen_inline_budget(tmp_path, run_async):
+    plugin, host = _plugin(tmp_path, {"inline_max_bytes": 200_000})
+    (tmp_path / "settings_version.json").write_text(json.dumps({"version": 2}), encoding="utf-8")
+    run_async(plugin._migrate_send_settings())
+    assert host.config.data["sticker_manager"]["send"]["inline_max_bytes"] == 200_000

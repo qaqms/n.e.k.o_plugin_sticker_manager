@@ -18,7 +18,7 @@ def _entry_metadata():
 
 def test_all_management_entries_opt_out_of_automatic_agent_routing():
     entries = _entry_metadata()
-    assert len(entries) == 37
+    assert len(entries) == 41
     assert {
         "send", "list", "preview", "preview_batch", "switch", "set_eagerness", "set_reminder_interval", "set_send_cooldown",
         "set_eager_attachment_turns", "test_selection", "test_vision", "auto_label", "add_batch", "set_every_reply", "set_send_probability",

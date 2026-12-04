@@ -62,7 +62,6 @@ from .core import (
     INTERNAL_SELECTION_NOTE,
     MAX_STICKER_BYTES,
     NEXT_STEP_NOTE,
-    OFFICIAL_PACK_RELPATH,
     PREVIEW_CHUNK_BYTES,
     SELECTION_HINT,
     SEND_CANDIDATES_MAX,
@@ -89,16 +88,20 @@ from .core.quick_candidates import quick_candidates_for_tool
 from .core.tool_surface import build_list_tool_description
 from .services import Awareness, LanlanResolver, Library, RunStats, Sender, ToolWatch, gave_shape
 from .services.auto_label import AutoLabeler
-from .services.bundled_pack import pack_exists
 from .services.eager_attachment import EagerAttachment
+from .services.market import Market, MarketError
 from .services.reply_completed import ReplyCompletedAttachment
 from .services.reply_diagnostics import reply_context_fields
 from .services.turn_end import TurnEndLogs, log_directories
 from .services.vision_probe import VisionProbe
 
 # Settings version 2 replaces eagerness tiers with a per-reply probability.
+# Version 3（2026-12-03）：普通通道内联预算默认从 256 KiB 拉到 360 KiB（尽量发原图）。旧装机的配置覆盖层里
+# 存着旧默认值 262144——只把**恰好等于旧默认值**的升上去，主人自己改过的数字不动。
 _SETTINGS_MARKER = "settings_version.json"
-_SETTINGS_VERSION = 2
+_SETTINGS_VERSION = 3
+_OLD_INLINE_DEFAULT = 256 * 1024
+_NEW_INLINE_DEFAULT = 360 * 1024
 _SETTINGS_V2 = {
     "probability": 0.5,
     "cooldown_sec": 0.0,
@@ -230,6 +233,13 @@ class StickerManagerPlugin(NekoPluginBase):
         self._vision_probe = VisionProbe(self)
         # 自动识图（第 2 阶段）：后台一拍一张，结果一张一存；面板只发指令、看进度。
         self._auto_label = AutoLabeler(self, self._library, logger=self.logger)
+        # 表情包市场（2026-12-03）：公开目录 + 多线路测速分段下载，下完走同一把尺导入。
+        self._market = Market(
+            self.data_path("market"),
+            importer=self._market_import,
+            zones=lambda: [str(zone["name"]) for zone in self._library.zones()],
+            logger=self.logger,
+        )
         # 运行账本的日志面（v0.20.0）：上一次报出去的指纹 + 时刻。见 `_maybe_log_run_ledger`。
         self._ledger_fingerprint: tuple[Any, ...] = ()
         self._ledger_logged_at = 0.0
@@ -242,20 +252,10 @@ class StickerManagerPlugin(NekoPluginBase):
     async def on_startup(self, **_):
         await self._migrate_send_settings()
         await self._reload_settings()
+        # 2026-12-03：插件不再内置官方表情包、首启也不再播种——官方图拆成了独立套图包
+        # 「官方表情包.zip」，和别的套图包一样从导入页导入（自带收藏区与发送副本）。
         loaded = self._library.load(force=True)
-        seed_note = "absent"
-        try:
-            # J-2 官方区内置（P2A）：首启把随包官方收藏收进「官方」区——尺在 Library.seed_official
-            # （只播一次/同名收编/空库才默认激活）。播种炸了不许拦 startup：它是锦上添花，
-            # 库的管理面不因此受伤；台账未盖，下次启动自动重试（幂等吃指纹查重）。
-            pack = self._official_pack_path()
-            if pack_exists(pack):
-                seed = self._library.seed_official(pack)
-                seed_note = str(seed.get("status", "?") if seed.get("status") != "io" else f"io:{seed.get('error')}")
-        except Exception:  # noqa: BLE001 - 播种异常只进日志，不拖死启动
-            self.logger.warning("sticker_manager official seed leaked", exc_info=True)
-            seed_note = "leaked"
-        self._warm_thumbs_soon()  # 缺的缩略图在后台补齐（新装的官方区、之前导入但没打开过的图）
+        self._warm_thumbs_soon()  # 缺的缩略图在后台补齐（之前导入但没打开过的图）
         # v0.17.0：她的分类目录 + 配图意愿都装进常驻面（工具描述），不再只活在一次性注入里。
         await self._reply_completed.maintain()
         self._refresh_send_tool_surface()
@@ -267,18 +267,16 @@ class StickerManagerPlugin(NekoPluginBase):
         except Exception:  # noqa: BLE001 - 识图续跑坏了不许拦启动
             self.logger.warning("sticker_manager auto label recover leaked", exc_info=True)
         self.logger.info(
-            "sticker_manager ready: enabled={} stickers={} io_ok={} official_seed={}",
+            "sticker_manager ready: enabled={} stickers={} io_ok={}",
             self._settings.enabled,
             self._library.count(),
             loaded.ok,
-            seed_note,
         )
         return Ok(
             {
                 "status": "ready",
                 "enabled": self._settings.enabled,
                 "stickers": self._library.count(),
-                "official_seed": seed_note,
             }
         )
 
@@ -319,6 +317,10 @@ class StickerManagerPlugin(NekoPluginBase):
     @lifecycle(id="shutdown")
     async def on_shutdown(self, **_):
         self._thumb_warm_stop.set()
+        try:
+            await self._market.close()  # 下到一半的保留在 downloads/，下次接着下
+        except Exception:
+            self.logger.warning("market close failed", exc_info=True)
         await self._reply_completed.close()
         self._eager_attachment.invalidate(closing=True)
         self._note_deferred_outcomes(self._sender.cancel_pending(settings=self._settings, closing=True))
@@ -1156,40 +1158,6 @@ class StickerManagerPlugin(NekoPluginBase):
         if not ok:
             return Err(SdkError(error or "zone_io_error"))
         return Ok({"note": "zone_removed", "zone_id": zone_id, "removed": removed})
-
-    def _official_pack_path(self) -> Path:
-        """内置官方包的定位尺（代码根只读区，J-2 P2A）：打包、首启播种、恢复按钮三处同源。
-
-        测试把同名实例属性换成假包路径即可（入口/快照/启动都走这把尺）。
-        """
-        return Path(str(self.plugin_dir)).joinpath(*OFFICIAL_PACK_RELPATH)
-
-    @ui.action(
-        id="zone_restore_official",
-        label=tr("actions.zone_restore_official.label", default="Restore official"),
-        tone="default",
-        refresh_context=True,
-    )
-    @plugin_entry(
-        id="zone_restore_official",
-        metadata={"agent_auto": False},
-        name=tr("entries.zone_restore_official.name", default="恢复官方收藏区"),
-        description=tr(
-            "entries.zone_restore_official.description",
-            default="官方区被拆掉后的补救入口：把随包的官方收藏重新收进「官方」区（内容指纹查重，不会重入重图）；不会抢走她当前正在用的区，除非库本来就是空的",
-        ),
-        input_schema={"type": "object", "properties": {}},
-        llm_result_fields=["note", "zone", "imported", "duplicates"],
-        timeout=120.0,
-    )
-    async def zone_restore_official_entry(self, **_):
-        pack = self._official_pack_path()
-        if not pack_exists(pack):
-            return Err(SdkError("official_pack_missing"))
-        seed = self._library.seed_official(pack, force=True)
-        if seed.get("status") in {"io", "invalid_assets"}:
-            return Err(SdkError(str(seed.get("error") or "library_io_error")))
-        return Ok({"note": "official_restored", **seed})
 
     @ui.action(
         id="batch_update",
@@ -2335,6 +2303,33 @@ class StickerManagerPlugin(NekoPluginBase):
         return Ok({"note": "upload_chunked", "received": seq + 1})
 
     @ui.action(
+        id="import_upload_abort",
+        label=tr("actions.import_upload_abort.label", default="Upload abort"),
+        tone="default",
+        refresh_context=False,
+    )
+    @plugin_entry(
+        id="import_upload_abort",
+        metadata={"agent_auto": False},
+        name=tr("entries.import_upload_abort.name", default="放弃上传"),
+        description=tr(
+            "entries.import_upload_abort.description",
+            default="面板上传失败放弃时调用：立刻删掉这次上传的暂存文件；会话不存在也算成功",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "session": {"type": "string", "description": tr("fields.upload_session", default="上传会话 id")},
+            },
+            "required": ["session"],
+        },
+        llm_result_fields=["note", "dropped"],
+        timeout=30.0,
+    )
+    async def import_upload_abort_entry(self, session: str = "", **_):
+        return Ok({"note": "upload_aborted", "dropped": self._library.upload_abort(session)})
+
+    @ui.action(
         id="import_upload_finish",
         label=tr("actions.import_upload_finish.label", default="Upload finish"),
         tone="primary",
@@ -2414,6 +2409,125 @@ class StickerManagerPlugin(NekoPluginBase):
             return Err(SdkError(error))
         return Ok({"note": "pack_exported", **result})
 
+    # ------------------------------------------------------------------
+    # 表情包市场
+    # ------------------------------------------------------------------
+
+    async def _market_import(self, path: Path, pack: Any) -> dict[str, Any]:
+        loaded = self._library.load()
+        if not loaded.ok:
+            raise MarketError(loaded.code)
+        since = time.time()
+        report: dict[str, Any] = {}
+        summary: dict[str, Any] = dict(await asyncio.to_thread(self._library.import_pack, path, report=report))
+        if report.get("zones"):
+            summary["zones"] = report["zones"]
+            summary["created_zones"] = report["created_zones"]
+        if report.get("delivery"):
+            summary["delivery"] = report["delivery"]
+        summary["label_queued"] = self._queue_imported(since)
+        return summary
+
+    @ui.action(
+        id="market_list",
+        label=tr("actions.market_list.label", default="Market list"),
+        tone="default",
+        refresh_context=False,
+    )
+    @plugin_entry(
+        id="market_list",
+        metadata={"agent_auto": False},
+        name=tr("entries.market_list.name", default="列出表情包市场"),
+        description=tr(
+            "entries.market_list.description",
+            default="从公开目录（多条线路取最新的一份）列出可下载的套图包，带封面、大小和安装状态；refresh=true 跳过缓存",
+        ),
+        input_schema={"type": "object", "properties": {"refresh": {"type": "boolean"}}},
+        llm_result_fields=["note", "revision", "via"],
+        timeout=30.0,
+    )
+    async def market_list_entry(self, refresh: Any = False, **_):
+        try:
+            listing = await self._market.listing(refresh=refresh is True)
+        except MarketError as error:
+            return Err(SdkError(error.code))
+        return Ok({"note": "market_list", **listing})
+
+    @ui.action(
+        id="market_install",
+        label=tr("actions.market_install.label", default="Download pack"),
+        tone="primary",
+        refresh_context=False,
+    )
+    @plugin_entry(
+        id="market_install",
+        metadata={"agent_auto": False},
+        name=tr("entries.market_install.name", default="下载并导入市场里的套图包"),
+        description=tr(
+            "entries.market_install.description",
+            default="后台开始下载：先测速选线，再分段并行拉取、逐片校验，下完自动导入；进度用 market_status 看，同一时刻只跑一个",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"pack": {"type": "string", "description": tr("fields.market_pack", default="目录里的包 id")}},
+            "required": ["pack"],
+        },
+        llm_result_fields=["note", "job"],
+        timeout=30.0,
+    )
+    async def market_install_entry(self, pack: str = "", **_):
+        try:
+            job = await self._market.install(pack)
+        except MarketError as error:
+            return Err(SdkError(error.code))
+        return Ok({"note": "market_started", "job": job})
+
+    @ui.action(
+        id="market_status",
+        label=tr("actions.market_status.label", default="Download status"),
+        tone="default",
+        refresh_context=False,
+    )
+    @plugin_entry(
+        id="market_status",
+        metadata={"agent_auto": False},
+        name=tr("entries.market_status.name", default="查看市场下载进度"),
+        description=tr(
+            "entries.market_status.description",
+            default="当前下载任务的状态、已下字节、速度和正在用的线路；没有任务时 job 为空",
+        ),
+        input_schema={"type": "object", "properties": {}},
+        llm_result_fields=["note", "job"],
+        timeout=10.0,
+    )
+    async def market_status_entry(self, **_):
+        return Ok({"note": "market_status", "job": self._market.job()})
+
+    @ui.action(
+        id="market_cancel",
+        label=tr("actions.market_cancel.label", default="Stop download"),
+        tone="default",
+        refresh_context=False,
+    )
+    @plugin_entry(
+        id="market_cancel",
+        metadata={"agent_auto": False},
+        name=tr("entries.market_cancel.name", default="暂停或取消市场下载"),
+        description=tr(
+            "entries.market_cancel.description",
+            default="停下当前下载；discard=false 保留已下的部分（下次接着下），discard=true 连已下的一起删掉",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"discard": {"type": "boolean"}, "pack": {"type": "string"}},
+        },
+        llm_result_fields=["note", "stopped"],
+        timeout=30.0,
+    )
+    async def market_cancel_entry(self, discard: Any = False, pack: str = "", **_):
+        stopped = await self._market.cancel(discard=discard is True, pack_id=pack if isinstance(pack, str) else "")
+        return Ok({"note": "market_cancelled", "stopped": stopped, "job": self._market.job()})
+
     @ui.action(
         id="awareness_now",
         label=tr("actions.awareness_now.label", default="Ping"),
@@ -2490,15 +2604,6 @@ class StickerManagerPlugin(NekoPluginBase):
             # J-1：区的脸面（tab 序=插入序）+ 她的世界窗口在哪个区。
             "zones": self._library.zones(),
             "active_zone": self._library.active_zone(),
-            # J-2：官方区的脸面——pack=随包官方装在不在（恢复按钮的前提），zone=它在哪个区
-            # （空串=不在册，面板 tab 尾出「恢复官方收藏」），seeded=播种台账。
-            # J-3：pack_version=已应用的官方包内容版本（0=从没刷过标签）——排障用，面板不读。
-            "official": {
-                "pack": pack_exists(self._official_pack_path()),
-                "zone": self._library.official_zone(),
-                "seeded": self._library.official_seeded(),
-                "pack_version": self._library.official_pack_version(),
-            },
             "usage": self._library.read_usage(limit=12),
             "inbox": {
                 "pending": len(self._library.inbox_files()),
@@ -2913,7 +3018,8 @@ class StickerManagerPlugin(NekoPluginBase):
     # ------------------------------------------------------------------
 
     async def _migrate_send_settings(self) -> None:
-        """One-time switch to probability-based sending (settings version 2).
+        """One-time switch to probability-based sending (settings version 2),
+        then (version 3) lift an inline budget still at the old 256 KiB default to 360 KiB.
 
         Owners asked that existing installs adopt the new defaults outright: tiers
         are retired, frequency is the per-reply probability and cooldown is off.
@@ -2922,16 +3028,25 @@ class StickerManagerPlugin(NekoPluginBase):
         the next start.
         """
         marker = Path(self.data_path(_SETTINGS_MARKER))
+        version = 0
         try:
-            if json.loads(marker.read_text(encoding="utf-8")).get("version", 0) >= _SETTINGS_VERSION:
+            version = int(json.loads(marker.read_text(encoding="utf-8")).get("version", 0))
+            if version >= _SETTINGS_VERSION:
                 return
         except FileNotFoundError:
             pass
         except Exception:
             self.logger.warning("settings migration marker unreadable; reapplying defaults")
+            version = 0
         try:
-            for key, value in _SETTINGS_V2.items():
-                await self.config.set(f"sticker_manager.send.{key}", value)
+            if version < 2:
+                for key, value in _SETTINGS_V2.items():
+                    await self.config.set(f"sticker_manager.send.{key}", value)
+            config = await self.config.dump()
+            section = config.get("sticker_manager", {}) if isinstance(config, dict) else {}
+            send = section.get("send", {}) if isinstance(section, dict) else {}
+            if isinstance(send, dict) and send.get("inline_max_bytes") == _OLD_INLINE_DEFAULT:
+                await self.config.set("sticker_manager.send.inline_max_bytes", _NEW_INLINE_DEFAULT)
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text(json.dumps({"version": _SETTINGS_VERSION}), encoding="utf-8")
         except Exception:

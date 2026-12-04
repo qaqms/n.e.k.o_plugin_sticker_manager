@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import zipfile
 from pathlib import Path
 
 import pytest
@@ -19,7 +18,6 @@ from sticker_manager.core.configuration import SendSettings, StickerManagerSetti
 from sticker_manager.core.eagerness import INTERNAL_SELECTION_NOTE
 from sticker_manager.core.tool_surface import STANDING_MATCH_RULE, build_send_tool_description
 from sticker_manager.services.bundled_pack import open_pack
-from sticker_manager.services.library import Library
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "official/official_pack.zip"
@@ -568,31 +566,3 @@ def test_broad_positive_mood_never_fills_with_money_trophies_or_greetings(offici
 ])
 def test_explicit_event_and_scene_queries_keep_relevant_images(official_intent_pool, query, expected):
     assert expected in {row.id for row in search_intent_candidates(official_intent_pool, query)}
-
-
-def test_v2_label_upgrade_preserves_ids_owner_edits_usage_and_deleted_images(tmp_path):
-    with open_pack(PACK) as archive:
-        raw = json.loads(archive.read("manifest.json"))
-        rows = [row for row in raw["stickers"] if row["file"].startswith(("025_", "090_", "115_"))]
-        old_rows = [{**row, "caption": "old caption", "tags": ["old"]} for row in rows]
-        old_pack = tmp_path / "v2.zip"
-        with zipfile.ZipFile(old_pack, "w") as old:
-            old.writestr("manifest.json", json.dumps({"version": 3, "pack_version": 2, "stickers": old_rows}))
-            for row in rows:
-                old.writestr("stickers/" + row["file"], archive.read("stickers/" + row["file"]))
-    library = Library(tmp_path / "library")
-    assert library.load().ok
-    assert library.seed_official(old_pack)["imported"] == 3
-    stickers = {sticker.sha256: sticker for sticker in library.all()}
-    edited, untouched, deleted = [stickers[row["sha256"]] for row in rows]
-    library.update(edited.id, caption="主人亲手写的用途")
-    library.append_usage({"id": untouched.id, "ok": True, "lanlan": "K", "at": 1}, keep=200)
-    library.remove(deleted.id)
-    before_ids = {sticker.id for sticker in library.all()}
-    result = library.refresh_official_labels(PACK)
-    assert result["status"] == "refreshed" and result["version"] == 3 and result["images_updated"] == 0
-    assert {sticker.id for sticker in library.all()} == before_ids
-    assert library.get(edited.id).caption == "主人亲手写的用途"
-    assert library.get(untouched.id).caption == rows[1]["caption"]
-    assert library.read_usage()[0]["id"] == untouched.id
-    assert library.refresh_official_labels(PACK) == {"status": "current", "version": 3}

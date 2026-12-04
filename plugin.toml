@@ -1,8 +1,8 @@
 [plugin]
 id = "sticker_manager"
 name = "表情包管理"
-description = "给她一个自己的表情包收藏间：内置官方收藏（190 张已分好 22 类、逐张标了梗义，首启自动收进「官方」区，拆掉后可恢复；包更新时标签会自动下发），也可自建分类收图；她在对话里按分类和情境自己挑一张发出去。支持 png/jpg/gif/webp，动图保留动画；每次发送都记台账，供跨轮去重与最近爱用排序。"
-short_description = "表情包收藏与发送：内置官方收藏 + 面板管理库，猫娘自主挑图发到聊天"
+description = "给她一个自己的表情包收藏间：从导入页导入套图包（官方整理好的「官方表情包」等，分好类、逐张标了梗义，自带收藏区和大动图的发送副本），也可自建分类收图；她在对话里按分类和情境自己挑一张发出去。支持 png/jpg/gif/webp，动图保留动画、尽量发原图；每次发送都记台账，供跨轮去重与最近爱用排序。"
+short_description = "表情包收藏与发送：套图包一键导入 + 面板管理库，猫娘自主挑图发到聊天"
 keywords = [
     "表情包",
     "贴纸",
@@ -67,7 +67,7 @@ auto_start = true
 
 [permissions.require]
 "plugin_sdk.main_agent.messages:push" = { reason = { zh-CN = "把选好的表情包发到猫娘的回复里", en = "Attach the chosen sticker to the character's reply" } }
-"system.network:connect" = { reason = { zh-CN = "只连本机宿主接口，查询角色与运行状态", en = "Query the local host API for the active character and status (loopback only)" }, hosts = ["127.0.0.1"] }
+"system.network:connect" = { reason = { zh-CN = "连本机宿主接口查询角色与运行状态；在面板的表情包市场里下载套图包时，从 GitHub、Gitee 和公共 GitHub 加速镜像下载（自动挑最快的线路，下完核对指纹）", en = "Query the local host API for the active character and status; when you download a pack from the panel's sticker market, fetch it from GitHub, Gitee or public GitHub mirrors (fastest route, verified by fingerprint)" }, hosts = ["127.0.0.1", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com", "cdn.jsdelivr.net", "fastly.jsdelivr.net", "gitee.com", "foruda.gitee.com", "raw.giteeusercontent.com", "ghfast.top", "gh-proxy.com", "ghproxy.net"] }
 "system.env:read" = { reason = { zh-CN = "读取宿主的数据目录位置", en = "Locate the host's data directory" } }
 
 [permissions.ask]
@@ -97,9 +97,9 @@ defer_tool_sends = false
 # 仅排队发送：生成结束后的逐段显示兼容缓冲（秒，0..30），不代表前端或 TTS 真正结束。
 # 0 = 恢复无额外缓冲；旧配置没有此键时自动使用默认值。
 reply_tail_display_buffer_sec = 2.0
-# 静态图走内联通道的字节上限；超过改走宿主上传换 URL（GIF/动画 WebP 例外：
-# 上传会把动图压平成 JPEG，动图内联不下就如实拒绝）。
-inline_max_bytes = 262144
+# 普通推送通道内联发图的字节上限（默认即允许的最大值 360 KiB，尽量发原图）；静态图超过改走宿主上传换 URL，
+# 动图超过就换套图包附带的发送副本（上传会把动图压平成 JPEG，没有副本就如实拒绝）。
+inline_max_bytes = 368640
 # 是否允许动图也走上传通道（代价：动画被压平）。默认关闭。
 animated_via_upload = false
 # 跨轮去重（轮 D①）：她自主选图时，同一角色卡最近 N 张成功发过的不再出现

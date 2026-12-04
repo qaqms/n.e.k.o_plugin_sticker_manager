@@ -369,7 +369,7 @@ def test_shutdown_drops_queue_and_prevents_new_sends(tmp_path, run_async):
 
 
 def test_disable_during_upload_invalidates_preparing_send(tmp_path, run_async):
-    plugin, host, sticker, _log, _signals = _setup(tmp_path, data=PNG_BYTES + b"0" * (300 * 1024))
+    plugin, host, sticker, _log, _signals = _setup(tmp_path, data=PNG_BYTES + b"0" * (400 * 1024))
 
     async def scenario():
         started, release = asyncio.Event(), asyncio.Event()

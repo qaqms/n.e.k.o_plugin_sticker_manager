@@ -2,7 +2,7 @@
 // 本文件不放任何呈现 JSX——它是“这张卡怎么想”，panel.tsx 里只留“怎么摆”。
 //
 // 尺没动，成文的纪律原样继承：
-// - 长任务两把尺对齐（陷阱 19）：导入/导出/收尾走 LONG_CALL，分块是短任务维持默认；
+// - 长任务两把尺对齐（陷阱 19）：导入/导出/收尾走 LONG_CALL；分块走 UPLOAD_CHUNK_CALL + 同块重试；
 // - 收图按体积限额分批，大图分块上传；服务端仍复用 add 的校验与查重；
 // - 全库共用**一个**隐藏图片输入框，目标分类走 ref 而不是 state（陷阱区轮 I 注释）；
 // - 删分类确认摊的是服务端张数 `section.total`（陷阱 22）。
@@ -16,6 +16,8 @@ import {
   readAsDataUrl,
   LONG_CALL,
   PACK_IMPORT_CALL,
+  UPLOAD_CHUNK_ATTEMPTS,
+  UPLOAD_CHUNK_CALL,
   MAX_BATCH_FILES,
   MAX_STICKER_BYTES,
 } from "./shared";
@@ -37,6 +39,36 @@ function readFileChunk(blob: any): Promise<string> {
     reader.onerror = () => reject(new Error("read_failed"));
     reader.readAsDataURL(blob);
   });
+}
+
+// 服务端明确拒收（会话没了/乱序/超限/写盘失败/块坏了）：重试没有意义，原样抛出。
+const FINAL_UPLOAD_ERROR = /upload_(session_unknown|seq_gap|too_large|write_failed|chunk_bad|not_zip|no_space)|invalid_image/;
+
+// 发一块；超时、桥接中断、网络抖动这类“不知道到没到”的失败按同一个 seq 原样重发——
+// 服务端把字节一致的上一块认作成功，所以不会写两遍。
+export async function uploadChunk(
+  surface: Surface,
+  session: string,
+  seq: number,
+  chunk: string,
+  wait: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await callAction(surface, "import_upload_chunk", { session, seq, data_base64: chunk }, UPLOAD_CHUNK_CALL);
+      return;
+    } catch (error) {
+      const text = String((error as any)?.message ?? error);
+      if (attempt >= UPLOAD_CHUNK_ATTEMPTS || FINAL_UPLOAD_ERROR.test(text)) throw error;
+      await wait(500 * attempt);
+    }
+  }
+}
+
+// 放弃上传：让服务端立刻删暂存体（尽力而为，失败也只是等 24 小时后的扫尸）。
+function abortUpload(surface: Surface, session: string): void {
+  if (!session) return;
+  callAction(surface, "import_upload_abort", { session }).catch(() => undefined);
 }
 
 export function useLibraryModel(surface: Surface) {
@@ -124,6 +156,13 @@ export function useLibraryModel(surface: Surface) {
   });
   // 套图包落区说明：包自带收藏区时说清进了哪个区、是不是新建的；否则照旧报目标区。
   const packZoneNote = (fin: any, fallbackName: string) => {
+    const copies = Number(fin?.delivery) || 0;
+    const deliveryNote = copies > 0
+      ? t("panel.upload.delivery", { count: copies, defaultValue: "；{count} 张大动图存了发送副本" })
+      : "";
+    return packZoneOnly(fin, fallbackName) + deliveryNote;
+  };
+  const packZoneOnly = (fin: any, fallbackName: string) => {
     const zones: string[] = Array.isArray(fin?.zones) ? fin.zones.map((name: unknown) => String(name)) : [];
     if (!zones.length) return targetZoneNote(fallbackName);
     const created = new Set<string>(
@@ -273,12 +312,12 @@ export function useLibraryModel(surface: Surface) {
         surface,
         actionId,
         args,
-        actionId === "zone_remove" || actionId === "zone_restore_official" ? LONG_CALL : undefined,
+        actionId === "zone_remove" ? LONG_CALL : undefined,
       );
       const extra: Record<string, unknown> = { defaultValue: doneDefault };
       if (result) {
-        // 拆区报删掉的张数，恢复官方报收进的张数——同一只 toast 位，两把尺各自取数。
-        extra.count = result.removed ?? result.imported ?? 0;
+        // 拆区报删掉的张数。
+        extra.count = result.removed ?? 0;
       }
       if (params) {
         const keys = Object.keys(params);
@@ -307,9 +346,6 @@ export function useLibraryModel(surface: Surface) {
     zoneAction("zone_activate", { zone_id: zoneId }, "panel.zone.activated", "她的世界已切到这个区");
   const removeZone = (zoneId: string, name: string) =>
     zoneAction("zone_remove", { zone_id: zoneId }, "panel.zone.removed", "已拆区「{name}」（连带 {count} 张图）", { name });
-  // J-2：官方区被拆后的补救（拍板 P3：只播一次 + 恢复按钮）——长任务，走 LONG_CALL 那把尺。
-  const restoreOfficial = () =>
-    zoneAction("zone_restore_official", {}, "panel.zone.restored", "官方收藏已恢复：收了 {count} 张");
 
   const exportPack = async () => {
     if (!beginTask("export_pack")) return;
@@ -384,27 +420,29 @@ export function useLibraryModel(surface: Surface) {
       let nextChunk: Promise<string> | null = fileSize > 0
         ? readFileChunk(file.slice(0, chunkBytes))
         : null;
-      for (let offset = 0; offset < fileSize; offset += chunkBytes) {
-        const chunk = await (nextChunk as Promise<string>);
-        const following = offset + chunkBytes;
-        nextChunk = following < fileSize
-          ? readFileChunk(file.slice(following, following + chunkBytes))
-          : null;
-        // 发送失败时预读的那块不再有人等：吞掉它的拒绝，免得刷出未处理的 Promise 错误。
-        nextChunk?.catch(() => undefined);
-        await callAction(surface, "import_upload_chunk", {
-          session: sid,
-          seq,
-          data_base64: chunk,
-        });
-        seq += 1;
-        setLibraryNote(
-          t("panel.upload.progress", {
-            done: seq,
-            total,
-            defaultValue: "上传中 {done}/{total}…",
-          }),
-        );
+      try {
+        for (let offset = 0; offset < fileSize; offset += chunkBytes) {
+          const chunk = await (nextChunk as Promise<string>);
+          const following = offset + chunkBytes;
+          nextChunk = following < fileSize
+            ? readFileChunk(file.slice(following, following + chunkBytes))
+            : null;
+          // 发送失败时预读的那块不再有人等：吞掉它的拒绝，免得刷出未处理的 Promise 错误。
+          nextChunk?.catch(() => undefined);
+          await uploadChunk(surface, sid, seq, chunk);
+          seq += 1;
+          setLibraryNote(
+            t("panel.upload.progress", {
+              done: seq,
+              total,
+              defaultValue: "上传中 {done}/{total}…",
+            }),
+          );
+        }
+      } catch (error) {
+        // 重试也没救回来：别把几十 MB 的半截暂存体留在插件目录里等一天。
+        abortUpload(surface, sid);
+        throw error;
       }
       setLibraryNote(t("panel.upload.importing", { defaultValue: "上传完成，正在导入…" }));
       const fin = await callAction(
@@ -626,7 +664,12 @@ export function useLibraryModel(surface: Surface) {
       let seq = 0;
       for (let offset = 0; offset < Number(file.size); offset += chunkBytes) {
         const chunk = await readFileChunk(file.slice(offset, offset + chunkBytes));
-        await callAction(surface, "import_upload_chunk", { session: sid, seq, data_base64: chunk });
+        try {
+          await uploadChunk(surface, sid, seq, chunk);
+        } catch (error) {
+          abortUpload(surface, sid);
+          throw error;
+        }
         seq += 1;
       }
       const result = await callAction(surface, "import_upload_finish", {
@@ -885,13 +928,11 @@ export function useLibraryModel(surface: Surface) {
     activeZone,
     view,
     setViewZone: switchViewZone,
-    officialInfo: (surface.state && surface.state.official) || {},
     createZone,
     renameZone,
     setZoneDesc,
     activateZone,
     removeZone,
-    restoreOfficial,
     libraryNote: refreshFailed
       ? [libraryNote, t("panel.refresh.failed", {
           defaultValue: "操作已完成，但列表刷新失败；请重试刷新。",

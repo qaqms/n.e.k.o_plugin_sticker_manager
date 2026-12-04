@@ -41,7 +41,6 @@ from ..core.catalog import Sticker, detect_image_format
 from ..core.configuration import StickerManagerSettings
 from ..core.media import preserves_animation
 from .library import Library
-from .official_delivery import OfficialDelivery
 from .turn_end import EndTicket, TurnEndLogs
 
 # 稳定错误码（模型/面板各自的文案层翻译它们）
@@ -143,7 +142,6 @@ class Sender:
         self._drain_lock = threading.Lock()
         self._closed = False
         self._epoch = 0
-        self._official_delivery: OfficialDelivery | None = None
         self._attempt_versions: dict[str, int] = {}
 
     def activity(self, lanlan: str) -> tuple[int, bool, float]:
@@ -350,20 +348,13 @@ class Sender:
         inline_budget = (
             _HOST_REPLY_TAIL_INLINE_MAX_BYTES if host_client is not None else settings.send.inline_max_bytes
         )
-        if len(data) > inline_budget:
-            pack_path = getattr(self._plugin, "_official_pack_path", None)
-            if callable(pack_path):
-                try:
-                    if self._official_delivery is None:
-                        self._official_delivery = OfficialDelivery(pack_path())
-                    variant = self._official_delivery.resolve(data)
-                except Exception:
-                    self._log("official delivery asset unavailable", exc=True)
-                    return SendResult.failure(ERR_BAD_IMAGE, sticker_id=sticker.id)
-                if variant is not None:
-                    data = variant
-                    mime = "image/webp"
-                    self._log(f"official delivery variant: id={sticker.id} bytes={len(data)}")
+        if len(data) > inline_budget and preserves_animation(data, mime):
+            # 原图放得下就永远发原图；只有动图超了这条通道的预算，才换导入套图包时存下的 WebP 发送副本。
+            variant = await asyncio.to_thread(self._library.delivery_for, sticker)
+            if variant is not None and len(variant) <= inline_budget:
+                data = variant
+                mime = "image/webp"
+                self._log(f"delivery copy: id={sticker.id} bytes={len(data)}")
 
         ticket = None
         if host_client is None and self._turn_end is not None and (

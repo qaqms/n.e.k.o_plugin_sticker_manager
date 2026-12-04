@@ -75,14 +75,12 @@ export type GroupInfo = {
 };
 
 // J-1：区（分类的上层）。active = 她在用的那个区；非激活区对她整体隐形。
-// J-2：builtin = 官方区（随包播种的那个）；它的生死决定「恢复官方收藏」按钮出不出。
 export type ZoneInfo = {
   id: string;
   name: string;
   desc?: string;
   active?: boolean;
   total?: number;
-  builtin?: boolean;
 };
 
 // 轮 I（分类优先）：浏览与收图都以分类为单位——一个分类一个区块，
@@ -141,8 +139,6 @@ export type State = {
   // J-1：区的脸面（tab 序）与她的世界窗口。usage/inbox 后端仍发，面板不展示。
   zones?: ZoneInfo[];
   active_zone?: string;
-  // J-2：官方区的尺——pack=随包官方装在不在，zone=它在哪个区（空=不在册），seeded=播种台账。
-  official?: { pack?: boolean; zone?: string; seeded?: boolean };
   // 使用台账（新的在前）：概览页“最近发出”只读 ok 且仍在库里的 id。收件箱面板不展示。
   usage?: Array<{ at?: number; id?: string; lanlan?: string; source?: string; ok?: boolean }>;
   awareness?: AwarenessState;
@@ -274,6 +270,11 @@ export const MAX_STICKER_BYTES = 8 * 1024 * 1024;
 export const LONG_CALL = { timeoutMs: 120000 };
 // 套图包导入收尾（单包可到 4096 张 / 1GiB）：与服务端 import_upload_finish 的 600s 对齐。
 export const PACK_IMPORT_CALL = { timeoutMs: 600000 };
+// 分块上传单块：服务端一块 ~20ms，但宿主页面/iframe 主线程偶尔会卡住整段（2026-12-03 实测
+// 424MB 套图包传到第 21 块，请求根本没出 iframe，30s 后报 "Hosted surface request timed out"）。
+// 放宽到 60s，再配合 uploadChunk 的同块重试（服务端认得原样重发的上一块）。
+export const UPLOAD_CHUNK_CALL = { timeoutMs: 60000 };
+export const UPLOAD_CHUNK_ATTEMPTS = 4;
 
 export function parseBatchTags(value: unknown): string[] {
   const parts = typeof value === "string" ? value.split(/[,，、]/) : Array.isArray(value) ? value : [];
