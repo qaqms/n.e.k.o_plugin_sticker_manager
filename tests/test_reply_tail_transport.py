@@ -39,9 +39,37 @@ def test_facade_stub_keeps_a_real_shared_sdk_importable(tmp_path, monkeypatch):
     assert sys.modules["plugin.sdk.plugin"].llm_tool is not None
 
 
+@pytest.fixture
+def host_runtime_root(tmp_path_factory, monkeypatch):
+    """Point the host's data root at a pytest temp dir before any host module is imported.
+
+    Importing ``main_logic.core`` builds the host's ConfigManager singleton at module level and
+    migrates (creates config/, memory/, card_faces/ ...) under whatever root it resolves. The host
+    redirects that for its own ``tests/`` tree only; ``plugin/plugins/<name>/tests`` get just the
+    real-data write guard, so this test redirects it itself, through the storage-root variables the
+    host launcher uses. One root per session: the singleton outlives the test that created it.
+    """
+    root = tmp_path_factory.getbasetemp() / "neko_host_runtime"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setenv("NEKO_STORAGE_SELECTED_ROOT", str(root))
+    monkeypatch.setenv("NEKO_STORAGE_ANCHOR_ROOT", str(root))
+    monkeypatch.setenv("NEKO_DO_NOT_TRACK", "1")
+    return root
+
+
+def _assert_host_root_isolated(root: Path) -> None:
+    from utils import config_manager
+
+    peek = getattr(config_manager, "peek_app_docs_dir", None)
+    if peek is None:  # older host without the helper
+        return
+    current = peek()
+    assert current is not None and Path(current).resolve().is_relative_to(root.resolve()), current
+
+
 @pytest.mark.parametrize("outcome", ["submitted", "cancelled", "lost_ack"])
 @pytest.mark.parametrize("image_source", ["generated", "largest_official"])
-def test_actual_sender_sdk_host_transport(tmp_path, run_async, monkeypatch, outcome, image_source):
+def test_actual_sender_sdk_host_transport(tmp_path, run_async, monkeypatch, host_runtime_root, outcome, image_source):
     host_tail = pytest.importorskip("main_logic.reply_tail")
     # The plugin and host both have a services package; transport uses the host.
     monkeypatch.syspath_prepend(str(Path(host_tail.__file__).parents[1]))
@@ -59,6 +87,7 @@ def test_actual_sender_sdk_host_transport(tmp_path, run_async, monkeypatch, outc
 
     # Normal server startup binds the real image validator used by reply-tail.
     importlib.import_module("app.main_server.character_runtime")
+    _assert_host_root_isolated(host_runtime_root)
 
     image = BytesIO()
     Image.new("RGB", (2, 2), "red").save(
