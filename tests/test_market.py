@@ -189,6 +189,19 @@ class TestIndex:
             with pytest.raises(MarketError):
                 parse_index(raw)
 
+    def test_credits_and_license_are_optional_text(self):
+        blob = b"x" * 10
+        raw = make_index(blob, [blob])
+        assert parse_index(raw).packs[0].public()["credits"] == ""
+        raw["packs"][0].update(credits="画师：A；整理：B", license="仅限非商业使用")
+        pack = parse_index(raw).packs[0]
+        assert (pack.public()["credits"], pack.public()["license"]) == ("画师：A；整理：B", "仅限非商业使用")
+        for bad in ({"credits": 1}, {"license": "x" * 301}):
+            broken = json.loads(json.dumps(raw))
+            broken["packs"][0].update(bad)
+            with pytest.raises(MarketError):
+                parse_index(broken)
+
     def test_mirrors_only_wrap_github(self):
         assert candidate_urls(GH + "a", ("https://m/{url}",)) == [GH + "a", "https://m/" + GH + "a"]
         assert candidate_urls(GITEE + "a", ("https://m/{url}",)) == [GITEE + "a"]
@@ -506,14 +519,22 @@ def test_publish_tool_output_is_a_valid_catalog_and_parts_rebuild_the_pack(tmp_p
     source = tmp_path / "演示包.zip"
     source.write_bytes(blob)
 
-    raw = publish.build([("demo", source)], tmp_path / "out", versions={"demo": 3}, descs={}, covers={}, revision=5)
+    raw = publish.build([("demo", source)], tmp_path / "out", versions={"demo": 3}, descs={}, covers={}, revision=5,
+                        credits={"demo": "画师：A"}, licenses={"demo": "仅限非商业使用"},
+                        gitee_repos={"demo": "someone/packs2"})
 
     index = parse_index(json.loads((tmp_path / "out" / "repo" / "index.json").read_text(encoding="utf-8")))
     pack = index.get("demo")
     assert index.revision == 5 and raw["packs"][0]["name"] == "演示包"
     assert pack.version == 3 and pack.zone == "演示包" and pack.count == 7 and pack.groups == 1
     assert pack.cover.startswith("data:image/webp;base64,")
-    assert pack.sources[0].endswith("/demo-v3/") and "gitee.com" in pack.sources[1]
+    assert (pack.credits, pack.license) == ("画师：A", "仅限非商业使用")
+    assert pack.sources[0].endswith("/demo-v3/")
+    assert pack.sources[1] == "https://gitee.com/someone/packs2/releases/download/demo-v3/"
+    upload_spec = importlib.util.spec_from_file_location("sticker_market_upload", tools / "market_upload.py")
+    upload = importlib.util.module_from_spec(upload_spec)
+    upload_spec.loader.exec_module(upload)
+    assert upload._gitee_repo(list(pack.sources)) == "someone/packs2"
     assert len(pack.parts) == -(-len(blob) // 5000)
     rebuilt = b"".join((tmp_path / "out" / "releases" / "demo-v3" / p.file).read_bytes() for p in pack.parts)
     assert rebuilt == blob and hashlib.sha256(rebuilt).hexdigest() == pack.sha256

@@ -44,7 +44,8 @@ def _github_token() -> str:
     return token
 
 
-def upload_github(tag: str, files: list[Path], title: str, *, repo: str, apply: bool, parallel: int = 1) -> None:
+def upload_github(tag: str, files: list[Path], title: str, *, repo: str, apply: bool, parallel: int = 1,
+                  body: str = "") -> None:
     """GitHub REST API 管发行版，curl 传数据（gh release create 在代理环境下实测会卡住不传）：一片一片传、打印进度；
     已有同名且大小一致的附件跳过，大小不对的删掉重传；全部传完再把草稿发布出去。"""
     print(f"github: release {tag} on {repo} ({len(files)} files)")
@@ -57,7 +58,7 @@ def upload_github(tag: str, files: list[Path], title: str, *, repo: str, apply: 
                         if r.get("tag_name") == tag), None)
         if release is None:
             created = client.post(f"{api}/releases", json={
-                "tag_name": tag, "target_commitish": "main", "name": title, "body": title, "draft": True,
+                "tag_name": tag, "target_commitish": "main", "name": title, "body": body or title, "draft": True,
             })
             created.raise_for_status()
             release = created.json()
@@ -99,7 +100,7 @@ def upload_github(tag: str, files: list[Path], title: str, *, repo: str, apply: 
             print("  published")
 
 
-def upload_gitee(tag: str, files: list[Path], title: str, *, repo: str, apply: bool) -> None:
+def upload_gitee(tag: str, files: list[Path], title: str, *, repo: str, apply: bool, body: str = "") -> None:
     token = os.environ.get("GITEE_TOKEN", "")
     print(f"gitee: release {tag} on {repo} ({len(files)} files)")
     if not apply:
@@ -111,7 +112,7 @@ def upload_gitee(tag: str, files: list[Path], title: str, *, repo: str, apply: b
         release = found.json() if found.status_code == 200 and found.content.strip() not in (b"", b"null") else None
         if not release:
             created = client.post(f"{GITEE_API}/repos/{repo}/releases", data={
-                "access_token": token, "tag_name": tag, "name": title, "body": title, "target_commitish": "main",
+                "access_token": token, "tag_name": tag, "name": title, "body": body or title, "target_commitish": "main",
             })
             created.raise_for_status()
             release = created.json()
@@ -131,6 +132,13 @@ def upload_gitee(tag: str, files: list[Path], title: str, *, repo: str, apply: b
             print("  sent", path.name)
 
 
+def _gitee_repo(sources: list[str]) -> str:
+    for base in sources:
+        if base.startswith("https://gitee.com/") and "/releases/download/" in base:
+            return base[len("https://gitee.com/"):].split("/releases/download/", 1)[0]
+    return ""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--out", type=Path, required=True)
@@ -138,21 +146,30 @@ def main() -> None:
     parser.add_argument("--github", action="store_true")
     parser.add_argument("--gitee", action="store_true")
     parser.add_argument("--repo", default=REPO)
-    parser.add_argument("--gitee-repo", default=GITEE_REPO)
+    parser.add_argument("--gitee-repo", default="", help="缺省按目录里这个包登记的 Gitee 地址")
     parser.add_argument("--parallel", type=int, default=3, help="GitHub 同时传几片（代理按连接限速时调大）")
     parser.add_argument("--yes", action="store_true", help="真的上传（不加只打印）")
     args = parser.parse_args()
     index = json.loads((args.out / "repo" / "index.json").read_text(encoding="utf-8"))
     targets = {f"{p['id']}-v{p['version']}": p["name"] for p in index["packs"]}
+    # 第三方授权包的署名和许可也写进发行版说明，直接打开发行版页面的人也能看到
+    notes = {f"{p['id']}-v{p['version']}": "\n\n".join(
+        line for line in (f"署名：{p['credits']}" if p.get("credits") else "",
+                          f"许可：{p['license']}" if p.get("license") else "") if line)
+        for p in index["packs"]}
+    # 每个包的 Gitee 仓库以目录登记为准（旧仓库容量满后，新包挂在别的仓库）
+    gitee_repos = {f"{p['id']}-v{p['version']}": _gitee_repo(p.get("sources", [])) for p in index["packs"]}
     tags = args.tag or list(targets)
     both = not args.github and not args.gitee
     for tag in tags:
         files = _release_files(args.out, tag)
         title = f"{targets.get(tag, tag)} {tag.rsplit('-v', 1)[-1] and 'v' + tag.rsplit('-v', 1)[-1]}"
+        body = "\n\n".join(part for part in (title, notes.get(tag, "")) if part)
         if args.github or both:
-            upload_github(tag, files, title, repo=args.repo, apply=args.yes, parallel=args.parallel)
+            upload_github(tag, files, title, repo=args.repo, apply=args.yes, parallel=args.parallel, body=body)
         if args.gitee or both:
-            upload_gitee(tag, files, title, repo=args.gitee_repo, apply=args.yes)
+            upload_gitee(tag, files, title, repo=args.gitee_repo or gitee_repos.get(tag) or GITEE_REPO,
+                         apply=args.yes, body=body)
     if not args.yes:
         print("dry run — add --yes to upload")
 

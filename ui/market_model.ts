@@ -21,6 +21,8 @@ export type MarketPack = {
   groups?: number;
   bytes: number;
   cover?: string;
+  credits?: string;
+  license?: string;
   status: "available" | "installed" | "update" | "paused" | "running";
   partial?: number;
   installed_version?: number;

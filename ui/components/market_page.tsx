@@ -165,6 +165,16 @@ export function MarketPage(props: {
               <h3 className="sticker-market-name">{pack.name}</h3>
               <span className="sticker-market-meta">{meta(pack)}</span>
               {pack.desc && !props.compact ? <p className="sticker-market-desc">{pack.desc}</p> : null}
+              {pack.credits ? (
+                <span className="sticker-market-credits">
+                  {t("panel.market.credits", { credits: pack.credits, defaultValue: "署名：{credits}" })}
+                </span>
+              ) : null}
+              {pack.license ? (
+                <span className="sticker-market-credits">
+                  {t("panel.market.license", { license: pack.license, defaultValue: "许可：{license}" })}
+                </span>
+              ) : null}
               {progress(pack)}
               <div className="sticker-market-actions">{actions(pack)}</div>
             </div>

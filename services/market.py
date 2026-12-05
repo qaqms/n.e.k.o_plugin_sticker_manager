@@ -105,11 +105,15 @@ class PackInfo:
     cover: str
     sources: tuple[str, ...]
     parts: tuple[Part, ...]
+    # 第三方素材的署名与许可（卡片上照登）：转载别人的图要原样带上作者和授权条件。
+    credits: str = ""
+    license: str = ""
 
     def public(self) -> dict[str, Any]:
         return {
             "id": self.id, "name": self.name, "version": self.version, "desc": self.desc, "zone": self.zone,
             "count": self.count, "groups": self.groups, "bytes": self.bytes, "cover": self.cover,
+            "credits": self.credits, "license": self.license,
         }
 
 
@@ -202,6 +206,8 @@ def parse_index(raw: Any) -> Index:
             count=_int(row.get("count", 0), 0, 100_000),
             groups=_int(row.get("groups", 0), 0, 10_000),
             bytes=total, sha256=digest, cover=cover, sources=bases, parts=tuple(parts),
+            credits=_text(row.get("credits"), 300, required=False),
+            license=_text(row.get("license"), 300, required=False),
         ))
     revision = raw.get("revision", 0)
     return Index(

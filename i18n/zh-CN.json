@@ -495,6 +495,8 @@
   "panel.market.empty": "目录里暂时还没有包。",
   "panel.market.unreachable": "目录没取到：{reason}",
   "panel.market.via": "目录来源：{via}",
+  "panel.market.credits": "署名：{credits}",
+  "panel.market.license": "许可：{license}",
   "panel.market.count": "{count} 张",
   "panel.market.groups": "{count} 类",
   "panel.market.install": "下载并导入",

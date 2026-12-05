@@ -75,7 +75,7 @@ const PANEL_STYLES = `
 .sticker-market-cover { flex:none; width:88px; height:88px; border-radius:6px; object-fit:cover; background:var(--surface); }
 .sticker-market-body { display:flex; flex-direction:column; gap:6px; min-width:0; flex:1; }
 .sticker-market-name { margin:0; font-size:15px; }
-.sticker-market-meta,.sticker-market-routes { font-size:12px; color:var(--muted); }
+.sticker-market-meta,.sticker-market-routes,.sticker-market-credits { font-size:12px; color:var(--muted); }
 .sticker-market-desc { margin:0; font-size:13px; line-height:1.5; }
 .sticker-market-progress { display:flex; flex-direction:column; gap:4px; }
 .sticker-market-progress .sticker-label-bar { flex:none; height:8px; }
