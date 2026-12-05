@@ -39,3 +39,6 @@ logs/
 
 # Unsplit development archive exceeds GitHub's single-file limit.
 official/official_pack.zip
+
+# 续接文档只留在本地，不进仓库
+docs/project-handoff-*.md
