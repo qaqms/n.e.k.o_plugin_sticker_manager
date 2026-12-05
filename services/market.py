@@ -464,6 +464,10 @@ class Market:
         pack = index.get(pack_id) if isinstance(pack_id, str) else None
         if pack is None:
             raise MarketError("market_pack_unknown")
+        # 已装好的同版本包不再下一遍（2026-12-05 实机：装完后面板刷新目录超时，卡片还显示
+        # 「下载并导入」，又被点了一次，把 165 张整套重下、全按重复跳过，记录也被改成 imported=0）。
+        if self.status_of(pack)["status"] == "installed":
+            raise MarketError("market_already_installed")
         staging = self._staging(pack)
         try:
             self._root.mkdir(parents=True, exist_ok=True)

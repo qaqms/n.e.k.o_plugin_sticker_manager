@@ -520,6 +520,8 @@
   "panel.market.error.market_pack_unknown": "目录里没有这个包，刷新目录再试",
   "panel.market.error.market_download_failed": "下载中断了，点「继续下载」接着下",
   "panel.market.error.market_checksum": "下载的文件校验不通过（线路回了坏数据），点「继续下载」重试",
+  "panel.market.stale": "目录刷新没成功（{reason}），下面是上次取到的结果",
+  "panel.market.error.market_already_installed": "这个包已经装好了，不用再下一遍",
   "panel.category.missing": "缺描述",
   "panel.category.no_desc": "还没有分类说明。选图模型会参考这句话判断什么时候用这一类。",
   "panel.focus.close": "关闭详情",

@@ -245,6 +245,21 @@ class TestInstall:
         assert not (tmp_path / "market" / "downloads" / "demo-v1").exists()
         assert run_async(market.listing())["packs"][0]["status"] == "installed"
 
+    def test_installed_pack_is_not_downloaded_again(self, tmp_path, run_async, monkeypatch):
+        # 2026-12-05 实机：装完后目录刷新超时，卡片仍是「下载并导入」，又点一次就整套重下。
+        market, net, library, blob, imported = _setup(tmp_path, monkeypatch=monkeypatch)
+
+        async def go():
+            await market.install("demo")
+            await _wait(market)
+            await market.install("demo")
+
+        with pytest.raises(MarketError) as caught:
+            run_async(go())
+        assert caught.value.code == "market_already_installed"
+        assert len(imported) == 1
+        assert json.loads((tmp_path / "market" / "installed.json").read_text(encoding="utf-8"))["demo"]["imported"] == 6
+
     def test_mirror_is_used(self, tmp_path, run_async, monkeypatch):
         market, net, library, blob, _ = _setup(tmp_path, monkeypatch=monkeypatch)
         market._mirrors = (MIRROR,)

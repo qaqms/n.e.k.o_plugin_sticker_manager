@@ -65,6 +65,7 @@ export function useMarketModel(surface: Surface, active: boolean) {
   const [job, setJob] = useState<MarketJob | null>(null);
   const jobRef = useRef<MarketJob | null>(null);
   const mounted = useRef(true);
+  const loadedRef = useRef(false);
 
   const describeError = (raw: unknown) => {
     const code = extractCode(raw instanceof Error ? raw.message : String(raw ?? "failed"));
@@ -77,6 +78,9 @@ export function useMarketModel(surface: Surface, active: boolean) {
     setJob(next);
     if (next && previous && isRunning(previous) && !isRunning(next)) {
       if (next.state === "done") {
+        // 先就地把卡片标成已安装：接下来的目录刷新要是超时（宿主每次动作都先拼整份面板上下文，
+        // 刚导入完最慢），卡片也不会还挂着「下载并导入」让人再点一遍（2026-12-05 实机）。
+        setPacks((list) => list.map((pack) => (pack.id === next.id ? { ...pack, status: "installed" } : pack)));
         const s = next.summary || {};
         setNote(s.activated
           ? t("panel.market.done_activated", {
@@ -109,12 +113,24 @@ export function useMarketModel(surface: Surface, active: boolean) {
       setPacks(Array.isArray(result?.packs) ? result.packs : []);
       setVia(String(result?.via || ""));
       setLoaded(true);
+      loadedRef.current = true;
       if (result && "job" in result) {
         jobRef.current = result.job || null;
         setJob(result.job || null);
       }
     } catch (failure) {
-      if (mounted.current) setError(describeError(failure));
+      if (!mounted.current) return;
+      // 已经有一份目录在手：刷新失败只提示一句，列表照旧可用；头一回就没取到才报错。
+      if (loadedRef.current) {
+        // 刚下完时那句「已导入…」更要紧，别被这句盖掉。
+        const stale = t("panel.market.stale", {
+          reason: describeError(failure),
+          defaultValue: "目录刷新没成功（{reason}），下面是上次取到的结果",
+        });
+        setNote((current) => current || stale);
+      } else {
+        setError(describeError(failure));
+      }
     } finally {
       if (mounted.current) setLoading(false);
     }
@@ -129,14 +145,22 @@ export function useMarketModel(surface: Surface, active: boolean) {
     if (active && !loaded && !loading) load(false);
   }, [active, loaded]);
 
+  // 上一次问完再隔 MARKET_POLL_MS 问下一次：宿主每个动作都要先拼一遍面板上下文，
+  // 定时器硬打每秒一发时，慢下来的请求会越堆越多，把后面的「市场目录」挤到超时。
   useEffect(() => {
     if (!isRunning(job)) return;
-    const timer = setInterval(() => {
-      callAction(surface, "market_status", {})
-        .then((result) => { if (mounted.current) applyJob(result?.job || null); })
-        .catch(() => undefined);
-    }, MARKET_POLL_MS);
-    return () => clearInterval(timer);
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = () => {
+      timer = setTimeout(() => {
+        callAction(surface, "market_status", {})
+          .then((result) => { if (mounted.current && !stopped) applyJob(result?.job || null); })
+          .catch(() => undefined)
+          .finally(() => { if (!stopped) tick(); });
+      }, MARKET_POLL_MS);
+    };
+    tick();
+    return () => { stopped = true; if (timer !== undefined) clearTimeout(timer); };
   }, [job ? job.state : "", job ? job.id : ""]);
 
   const run = async (op: string, action: string, args: Record<string, unknown>) => {

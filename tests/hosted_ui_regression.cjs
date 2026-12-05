@@ -1126,6 +1126,54 @@ test("the market loads its catalog only when opened, then polls a running downlo
   assert.equal(calls.filter((call) => call.action === "market_list").length, 2);
 });
 
+test("a finished download marks its card installed even when the follow-up catalog refresh times out", async () => {
+  // 2026-12-05 实机：装完后的目录刷新报「Hosted surface request timed out」，卡片还挂着
+  // 「下载并导入」，又被点了一遍，同一套整包重下。
+  let lists = 0;
+  let polls = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const pack = { id: "marisa", name: "魔理沙表情包", version: 1, bytes: 1000, status: "available" };
+  const running = { id: "marisa", name: "魔理沙表情包", version: 1, state: "downloading", done: 400, total: 1000, speed: 200, routes: [], error: "", summary: {} };
+  const props = surface(async (action) => {
+    if (action === "market_list") {
+      lists += 1;
+      if (lists > 1) throw new Error("Hosted surface request timed out");
+      return { result: { packs: [pack], via: "gitee.com", job: null } };
+    }
+    if (action === "market_install") return { result: { job: running } };
+    if (action === "market_status") {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      polls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      inFlight -= 1;
+      return { result: { job: polls < 2 ? running : { ...running, state: "done", done: 1000, summary: { imported: 165, duplicates: 0 } } } };
+    }
+    return { result: {} };
+  });
+  props.api.refresh = async () => undefined;
+  const env = environment();
+  const { useMarketModel, MARKET_POLL_MS } = env.load("ui/market_model.ts");
+  const runner = env.runner(() => useMarketModel(props, true));
+  runner.render();
+  await settle();
+  let model = runner.render();
+  await model.install("marisa");
+  model = runner.render();
+  for (let i = 0; i < 2; i++) {
+    await new Promise((resolve) => setTimeout(resolve, MARKET_POLL_MS + 80));
+    await settle();
+    model = runner.render();
+  }
+  assert.equal(model.job.state, "done");
+  assert.equal(lists, 2);
+  assert.equal(model.packs[0].status, "installed");
+  assert.equal(model.error, "", "a failed refresh after a good load is not a hard error");
+  assert.match(model.note, /已导入/);
+  assert.equal(maxInFlight, 1, "status polls never overlap");
+});
+
 test("market cards offer resume and discard for a paused pack and show progress for the running one", () => {
   const env = environment();
   const { MarketPage } = env.load("ui/components/market_page.tsx");

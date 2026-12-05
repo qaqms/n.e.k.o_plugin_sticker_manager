@@ -520,6 +520,8 @@
   "panel.market.error.market_pack_unknown": "That pack is not in the catalog; refresh and try again",
   "panel.market.error.market_download_failed": "The download was interrupted; press Resume to continue",
   "panel.market.error.market_checksum": "Downloaded data failed verification (a route returned bad bytes); press Resume to retry",
+  "panel.market.stale": "Could not refresh the catalog ({reason}); showing the last copy",
+  "panel.market.error.market_already_installed": "This pack is already installed; no need to download it again",
   "panel.category.missing": "Needs description",
   "panel.category.no_desc": "No category description yet. The selection model reads it to decide when to use this category.",
   "panel.focus.close": "Close details",
