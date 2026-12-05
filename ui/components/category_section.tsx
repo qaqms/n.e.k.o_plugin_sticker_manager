@@ -1,5 +1,5 @@
-// 分类区块（0.9.7 面板重构）：说明和操作直接摆在标题行下，不再折进“更多”菜单。
-// 选择模式下才出现“全选本组”；拖文件到区块上仍会收进这个分类。
+// 分类区块（2026-12-04 改版）：标题行只留名字、张数和一个“⋯”菜单（编辑说明 / 添加图片 / 删分类），
+// 说明紧贴标题下一行。选择模式下“全选本组”直接摆出来；拖文件到区块上仍会收进这个分类。
 import { Button, Field, Inline, Input, Stack, Text } from "@neko/plugin-ui";
 import { StickerTile } from "./sticker_tile";
 import { useFileDrop } from "../file_drop";
@@ -51,21 +51,38 @@ export function CategorySection(props: {
               {t("panel.section.select_all", { defaultValue: "全选本组" })}
             </Button>
           ) : null}
-          {section.editable ? (
-            <Button tone="default" disabled={props.disabled} onClick={props.onToggleDescEditing}>
-              {t("panel.section.desc_edit", { defaultValue: "编辑说明" })}
-            </Button>
-          ) : null}
-          {section.editable ? (
-            <Button tone="danger" disabled={props.disabled} onClick={props.onRemoveCategory}>
-              {t("panel.group.delete_button", { defaultValue: "删分类" })}
-            </Button>
-          ) : null}
-          <Button tone="default" disabled={props.disabled || props.collectBusy} onClick={props.onCollect}>
-            {props.collectBusy
-              ? t("panel.collect.busy_one", { defaultValue: "收藏中…" })
-              : t("panel.collect.button", { defaultValue: "添加图片" })}
-          </Button>
+          <details className="sticker-kebab">
+            <summary aria-label={t("panel.section.menu", { name: section.name, defaultValue: "{name}的操作" })}>⋯</summary>
+            <div className="sticker-kebab-menu">
+              <Button
+                tone="default"
+                disabled={props.disabled || props.collectBusy}
+                onClick={(event: any) => { closeMenu(event); props.onCollect(); }}
+              >
+                {props.collectBusy
+                  ? t("panel.collect.busy_one", { defaultValue: "收藏中…" })
+                  : t("panel.collect.button", { defaultValue: "添加图片" })}
+              </Button>
+              {section.editable ? (
+                <Button
+                  tone="default"
+                  disabled={props.disabled}
+                  onClick={(event: any) => { closeMenu(event); props.onToggleDescEditing(); }}
+                >
+                  {t("panel.section.desc_edit", { defaultValue: "编辑说明" })}
+                </Button>
+              ) : null}
+              {section.editable ? (
+                <Button
+                  tone="danger"
+                  disabled={props.disabled}
+                  onClick={(event: any) => { closeMenu(event); props.onRemoveCategory(); }}
+                >
+                  {t("panel.group.delete_button", { defaultValue: "删分类" })}
+                </Button>
+              ) : null}
+            </div>
+          </details>
         </div>
       </div>
       {editingDesc ? (
@@ -113,4 +130,13 @@ export function CategorySection(props: {
       </div>
     </section>
   );
+}
+
+// 放在导出之后（旧宿主模块拼接器的限制，见 tests/test_hosted_ui_module_layout.py）。
+// 点了菜单项就把“⋯”收起来，免得菜单一直盖在图墙上。
+function closeMenu(event: any) {
+  const menu = event && event.currentTarget && event.currentTarget.closest
+    ? event.currentTarget.closest("details")
+    : null;
+  if (menu) menu.removeAttribute("open");
 }

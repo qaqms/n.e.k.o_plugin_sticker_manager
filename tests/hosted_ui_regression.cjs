@@ -836,12 +836,23 @@ test("zone management and category descriptions expand without hiding the image 
   };
   const categoryRunner = env.runner(() => CategorySection(categoryProps));
   let categoryNode = categoryRunner.render();
-  assert.equal(walk(categoryNode, (item) => item.type === "details").length, 0);
+  // 2026-12-04 改版：编辑说明 / 删分类 / 添加图片收进标题行的“⋯”菜单，说明仍直接摆出来。
+  const kebab = walk(categoryNode, (item) => item.type === "details");
+  assert.equal(kebab.length, 1);
+  assert.equal(kebab[0].props.className, "sticker-kebab");
+  assert.equal(kebab[0].props.open, undefined);
   const description = walk(categoryNode, (item) => item.props.className === "sticker-category-desc")[0];
   assert.match(text(description), /Long category description/);
-  assert.ok(button(categoryNode, "编辑说明"));
-  assert.ok(button(categoryNode, "删分类"));
-  assert.ok(button(categoryNode, "添加图片"));
+  assert.ok(button(kebab[0], "编辑说明"));
+  assert.ok(button(kebab[0], "删分类"));
+  assert.ok(button(kebab[0], "添加图片"));
+  let removed = 0;
+  categoryProps.onRemoveCategory = () => { removed++; };
+  categoryNode = categoryRunner.render();
+  const opened = { removed: false, removeAttribute(name) { if (name === "open") this.removed = true; } };
+  button(categoryNode, "删分类").props.onClick({ currentTarget: { closest: () => opened } });
+  assert.equal(removed, 1);
+  assert.equal(opened.removed, true);
   assert.equal(walk(categoryNode, (item) => text(item) === "全选本组" && item.type.name === "Button").length, 0);
   assert.equal(walk(categoryNode, (item) => item.type.name === "StickerTile").length, 1);
   categoryProps.selecting = true;
@@ -1033,7 +1044,7 @@ test("image buttons and named checkboxes are siblings with guarded disabled hand
   assert.equal(opens, 1);
 });
 
-test("home is the default view and the four tabs switch pages", () => {
+test("overview is the default view and the five module tabs switch pages", () => {
   const env = environment();
   const Panel = env.load("ui/panel.tsx").default;
   const props = surface();
@@ -1042,21 +1053,29 @@ test("home is the default view and the four tabs switch pages", () => {
   const navigation = walk(node, (item) => item.type.name === "SegmentedControl")[0];
   assert.equal(navigation.props.value, "overview");
   assert.deepEqual(Array.from(navigation.props.options, (option) => option.value),
-    ["overview", "library", "get", "settings"]);
+    ["overview", "market", "library", "import", "settings"]);
+  assert.deepEqual(Array.from(navigation.props.options, (option) => option.label),
+    ["概览", "市场", "管理", "导入", "设置"]);
   assert.equal(walk(node, (item) => item.type.name === "OverviewPage").length, 1);
   assert.equal(walk(node, (item) => item.type.name === "CategorySection").length, 0);
   assert.equal(walk(node, (item) => item.type.name === "Card").length, 0);
-  // 「获取表情包」一页里上面是市场、下面是导入自己的
-  const pages = { library: ["CategoryNav"], get: ["MarketPage", "ImportPage"], settings: ["AwarenessCard"] };
+  // 每个模块一件事：市场和导入各占一页，设置页上面是发送分组、下面是折叠的高级与诊断
+  const pages = {
+    market: { MarketPage: 1, ImportPage: 0, LabelProgress: 0 },
+    library: { CategoryNav: 1, MarketPage: 0, LabelProgress: 1 },
+    import: { ImportPage: 1, MarketPage: 0, LabelProgress: 0 },
+    settings: { AwarenessCard: 2, LabelSettings: 1, Switch: 1 },
+  };
   for (const [tab, components] of Object.entries(pages)) {
     walk(node, (item) => item.type.name === "SegmentedControl")[0].props.onChange(tab);
     node = runner.render();
-    for (const component of components) {
-      assert.equal(walk(node, (item) => item.type.name === component).length, 1, `${tab}:${component}`);
+    for (const [component, count] of Object.entries(components)) {
+      assert.equal(walk(node, (item) => item.type.name === component).length, count, `${tab}:${component}`);
     }
     assert.equal(walk(node, (item) => item.type.name === "OverviewPage").length, 0, tab);
   }
-  assert.equal(walk(node, (item) => item.type.name === "AwarenessCard")[0].props.mode, "settings");
+  assert.deepEqual(walk(node, (item) => item.type.name === "AwarenessCard").map((item) => item.props.mode),
+    ["settings", "advanced"]);
 });
 
 test("the market loads its catalog only when opened, then polls a running download until it is done", async () => {
@@ -1155,10 +1174,17 @@ test("installed market cards say whether the pack is in use and can switch to it
     onActivateZone: (id) => used.push(["use", id]),
     onOpenZone: (id) => used.push(["open", id]),
   })).render();
-  const badges = walk(node, (item) => item.type.name === "StatusBadge").map((item) => item.props.label);
-  assert.deepEqual(badges, ["猫娘正在用", "已安装"]); // 区被删掉的包只说已安装
+  // 状态挂在封面角上的小旗：正在用的包是绿旗，没在用和区被删掉的包都只说已安装
+  const flags = walk(node, (item) => String(item.props.className || "").startsWith("sticker-market-flag"))
+    .map((item) => [text(item), item.props.className]);
+  assert.deepEqual(flags, [
+    ["猫娘正在用", "sticker-market-flag is-using"],
+    ["已安装", "sticker-market-flag"],
+    ["已安装", "sticker-market-flag"],
+  ]);
+  assert.equal(walk(node, (item) => item.type.name === "StatusBadge").length, 0);
   button(node, "让猫娘用这套").props.onClick();
-  const opens = walk(node, (item) => item.type.name === "Button" && text(item) === "去图库看看");
+  const opens = walk(node, (item) => item.type.name === "Button" && text(item) === "在管理里查看");
   assert.equal(opens.length, 2);
   opens[1].props.onClick();
   assert.deepEqual(used.map((a) => a.join(":")), ["use:z2", "open:z2"]);
@@ -1216,7 +1242,7 @@ test("overview counts undescribed stickers and opens the missing filter in the l
   const Overview = env.load("ui/components/overview.tsx").OverviewPage;
   const overviewProps = walk(node, (item) => item.type.name === "OverviewPage")[0].props;
   const overview = env.runner(() => Overview(overviewProps)).render();
-  assert.match(text(overview), /1 张图没有梗义和标签/);
+  assert.match(text(overview), /1 张图还没有梗义和标签/);
   button(overview, "去补描述").props.onClick();
   node = runner.render();
   const nav = walk(node, (item) => item.type.name === "CategoryNav")[0];
@@ -1272,7 +1298,18 @@ test("malformed batch acknowledgements preserve every unconfirmed selection", as
   assert.match(model.libraryNote, /invalid_batch_result/);
 });
 
-test("send cooldown saves numeric zero independently and blocks duplicate saves while pending", async () => {
+// 2026-12-04 改版：设置改完即存——数字框在 change（失焦或回车）时提交，输入过程只改草稿。
+function cooldownInput(node) {
+  return walk(node, (item) => item.type === "input" && item.props.type === "number")[0];
+}
+function typeCooldown(node, value) {
+  cooldownInput(node).props.onInput({ target: { value } });
+}
+function commitCooldown(node, value) {
+  cooldownInput(node).props.onChange({ target: { value } });
+}
+
+test("send cooldown saves numeric zero on commit and blocks duplicate saves while pending", async () => {
   const calls = [];
   let finish;
   const props = surface((action, args) => {
@@ -1285,29 +1322,29 @@ test("send cooldown saves numeric zero independently and blocks duplicate saves 
   const AwarenessCard = env.load("ui/components/awareness_card.tsx").AwarenessCard;
   const runner = env.runner(() => AwarenessCard({ surface: props, mode: "settings" }));
   let node = runner.render();
-  const input = walk(node, (item) => item.type.name === "Input")[0];
-  assert.equal(input.props.type, "number");
+  const input = cooldownInput(node);
   assert.equal(input.props.value, "20");
   assert.equal(input.props.max, 3600);
-  assert.equal(button(node, "保存发送冷却").props.disabled, true);
-  input.props.onChange("0");
+  assert.equal(walk(node, (item) => item.type.name === "Button").length, 0); // 没有“保存”按钮
+  typeCooldown(node, "0");
   node = runner.render();
-  assert.match(text(node), /当前发送冷却：20 秒/);
-  const save = button(node, "保存发送冷却");
-  save.props.onClick();
-  save.props.onClick();
+  assert.equal(calls.length, 0); // 打字过程中不保存
+  assert.equal(cooldownInput(node).props.value, "0");
+  commitCooldown(node, "0");
+  commitCooldown(node, "0");
   node = runner.render();
   assert.equal(calls.length, 1);
   assert.equal(calls[0].action, "set_send_cooldown");
   assert.deepEqual(calls[0].args, { cooldown_sec: 0 });
-  assert.equal(walk(node, (item) => item.type.name === "Input")[0].props.disabled, true);
+  assert.equal(cooldownInput(node).props.disabled, true);
   props.state.config.cooldown_sec = 0;
   finish({ result: { cooldown_sec: 0, note: "send_cooldown_set" } });
   await settle();
   node = runner.render();
-  assert.match(text(node), /关闭发送冷却/);
-  assert.match(walk(node, (item) => item.type.name === "Alert")[0].props.message, /发送冷却已保存/);
-  assert.equal(button(node, "保存发送冷却").props.disabled, true);
+  const saved = walk(node, (item) => item.props.className === "sticker-save-note")[0];
+  assert.match(text(saved), /发送冷却已保存/);
+  commitCooldown(node, "0");
+  assert.equal(calls.length, 1); // 和当前值一样就不再提交
 });
 
 test("invalid cooldown drafts never invoke an action and an external update refreshes the input", () => {
@@ -1319,47 +1356,72 @@ test("invalid cooldown drafts never invoke an action and an external update refr
   const runner = env.runner(() => AwarenessCard({ surface: props, mode: "settings" }));
   let node = runner.render();
   for (const value of ["", "-1", "3601", "NaN", "Infinity"]) {
-    walk(node, (item) => item.type.name === "Input")[0].props.onChange(value);
+    typeCooldown(node, value);
     node = runner.render();
-    const save = button(node, "保存发送冷却");
-    assert.equal(save.props.disabled, true);
-    save.props.onClick();
+    assert.equal(cooldownInput(node).props["aria-invalid"], "true", value);
+    assert.match(text(node), /请输入 0–3600 之间的数字/);
+    commitCooldown(node, value);
+    node = runner.render();
     assert.equal(calls.length, 0);
   }
   props.state.config.cooldown_sec = 60;
   node = runner.render();
-  assert.equal(walk(node, (item) => item.type.name === "Input")[0].props.value, "60");
-  assert.equal(button(node, "保存发送冷却").props.disabled, true);
+  assert.equal(cooldownInput(node).props.value, "60");
+  assert.equal(cooldownInput(node).props["aria-invalid"], "false");
 });
 
-test("failed cooldown save keeps the draft and current setting and allows retry", async () => {
-  const props = surface(async () => { throw new Error("config_unavailable"); });
+test("failed cooldown save keeps the draft and allows retry", async () => {
+  let calls = 0;
+  const props = surface(async () => { calls++; throw new Error("config_unavailable"); });
   props.state.config = { cooldown_sec: 20 };
   const env = environment();
   const AwarenessCard = env.load("ui/components/awareness_card.tsx").AwarenessCard;
   const runner = env.runner(() => AwarenessCard({ surface: props, mode: "settings" }));
   let node = runner.render();
-  walk(node, (item) => item.type.name === "Input")[0].props.onChange("0");
-  button(runner.render(), "保存发送冷却").props.onClick();
+  typeCooldown(node, "0");
+  commitCooldown(runner.render(), "0");
   await settle();
   node = runner.render();
-  assert.equal(walk(node, (item) => item.type.name === "Input")[0].props.value, "0");
-  assert.match(text(node), /当前发送冷却：20 秒/);
+  assert.equal(cooldownInput(node).props.value, "0");
+  assert.equal(cooldownInput(node).props.disabled, false);
   assert.equal(walk(node, (item) => item.type.name === "Alert")[0].props.tone, "danger");
-  assert.equal(button(node, "保存发送冷却").props.disabled, false);
+  commitCooldown(node, "0");
+  await settle();
+  assert.equal(calls, 2);
 });
 
-test("advanced reminder and diagnostics stay collapsed without hiding ordinary send controls", () => {
+test("probability slider drafts while dragging and saves once on release", async () => {
+  const calls = [];
+  const props = surface(async (action, args) => { calls.push({ action, args }); return { result: {} }; });
+  props.state.config = { probability: 0.5 };
   const env = environment();
   const AwarenessCard = env.load("ui/components/awareness_card.tsx").AwarenessCard;
-  const node = env.runner(() => AwarenessCard({ surface: surface(), mode: "settings" })).render();
+  const runner = env.runner(() => AwarenessCard({ surface: props, mode: "settings" }));
+  let node = runner.render();
+  const range = () => walk(node, (item) => item.type === "input" && item.props.type === "range")[0];
+  assert.equal(range().props.value, "50");
+  range().props.onInput({ target: { value: "70" } });
+  node = runner.render();
+  assert.match(text(node), /70%/);
+  assert.equal(calls.length, 0);
+  range().props.onChange({ target: { value: "70" } });
+  await settle();
+  assert.equal(JSON.stringify(calls), JSON.stringify([{ action: "set_send_probability", args: { probability: 0.7 } }]));
+});
+
+test("advanced reminder and diagnostics stay collapsed below the ordinary send rows", () => {
+  const env = environment();
+  const AwarenessCard = env.load("ui/components/awareness_card.tsx").AwarenessCard;
+  const rows = env.runner(() => AwarenessCard({ surface: surface(), mode: "settings" })).render();
+  assert.equal(walk(rows, (item) => item.type === "details").length, 0);
+  assert.equal(walk(rows, (item) => item.type === "input").length, 2);
+  const node = env.runner(() => AwarenessCard({ surface: surface(), mode: "advanced" })).render();
   const panels = walk(node, (item) => item.type === "details");
   assert.equal(panels.length, 2);
   assert.ok(panels.every((item) => !item.props.open));
   assert.equal(walk(panels[0], (item) => item.type.name === "Slider").length, 1);
   assert.equal(walk(panels[1], (item) => item.type === "dl").length, 2);
-  assert.equal(walk(panels[0], (item) => item.type.name === "Input").length, 0);
-  assert.equal(walk(node, (item) => item.type.name === "Input").length, 1);
+  assert.equal(walk(node, (item) => item.type === "input").length, 0);
 });
 
 test("toolbar toggles selection mode and category creation keeps the form visible", () => {
@@ -1514,10 +1576,11 @@ test("the library grid renders tiles in pages and grows on demand", () => {
   assert.equal(walk(node, (item) => item.type.name === "Button" && text(item).startsWith("显示更多")).length, 0);
 });
 
-test("the master switch lives on the settings tab and the overview offers a one-click enable", async () => {
+test("the master switch lives on the settings tab and the overview hero toggles it in one click", async () => {
   const calls = [];
   const env = environment();
   const Panel = env.load("ui/panel.tsx").default;
+  const Overview = env.load("ui/components/overview.tsx").OverviewPage;
   const props = surface(async (action, args) => {
     calls.push({ action, args });
     return { result: {} };
@@ -1529,9 +1592,21 @@ test("the master switch lives on the settings tab and the overview offers a one-
   const switches = () => walk(node, (item) => item.type.name === "Switch");
   assert.equal(switches().length, 0);
   assert.equal(walk(node, (item) => item.type.name === "StatusBadge")[0].props.label, "发表情包已关闭");
-  walk(node, (item) => item.type.name === "OverviewPage")[0].props.onEnable();
+  walk(node, (item) => item.type.name === "OverviewPage")[0].props.onToggleEnabled(true);
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(calls.find((c) => c.action === "switch").args.enabled, true);
+  props.state.enabled = true;
+  node = runner.render();
+  assert.equal(walk(node, (item) => item.type.name === "StatusBadge")[0].props.label, "YUI 发表情包中");
+  // 主卡上的电源按钮：开着时再点一下就关掉
+  const overviewProps = walk(node, (item) => item.type.name === "OverviewPage")[0].props;
+  assert.equal(overviewProps.onboarding, false);
+  const page = env.runner(() => Overview(overviewProps)).render();
+  const power = walk(page, (item) => item.type === "button" && item.props.role === "switch")[0];
+  assert.equal(power.props["aria-checked"], "true");
+  power.props.onClick();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.filter((c) => c.action === "switch").at(-1).args.enabled, false);
   walk(node, (item) => item.type.name === "SegmentedControl")[0].props.onChange("settings");
   node = runner.render();
   assert.equal(switches().length, 1);

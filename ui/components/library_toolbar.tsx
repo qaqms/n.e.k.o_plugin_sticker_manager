@@ -1,4 +1,4 @@
-// 图库工具条（0.9.7 面板重构）：搜索、选择模式开关（添加图片在各分类的标题行），
+// 管理页工具条（2026-12-04 改版）：搜索、选择模式开关、“＋ 添加图片”（收进当前筛选的分类），
 // 以及就地展开的新建分类表单。导入 zip、导出、体检已搬到“导入”页。
 // 全库共用的隐藏图片输入框仍放这里；目标分类走 ref 的纪律在 library_model.ts（轮 I）。
 
@@ -23,6 +23,7 @@ export function LibraryToolbar(props: {
   onCreate: () => void;
   onCancelCreate: () => void;
   onImageFiles: (files: any) => void;
+  onAddImages?: () => void;
 }) {
   const t = props.surface.t;
   return (
@@ -50,6 +51,17 @@ export function LibraryToolbar(props: {
             ? t("panel.select.done", { defaultValue: "完成选择" })
             : t("panel.select.start", { defaultValue: "选择" })}
         </Button>
+        {props.onAddImages ? (
+          <Button
+            tone="primary"
+            disabled={props.disabled || props.collectBusy}
+            onClick={() => { props.onAddImages?.(); }}
+          >
+            {props.collectBusy
+              ? t("panel.collect.busy_one", { defaultValue: "收藏中…" })
+              : t("panel.toolbar.add", { defaultValue: "＋ 添加图片" })}
+          </Button>
+        ) : null}
       </div>
       {props.creating ? (
         <Stack gap={6}>

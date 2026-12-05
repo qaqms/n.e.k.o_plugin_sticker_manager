@@ -2,7 +2,8 @@
 // 三种摆法共用一份文案和按钮：
 // - strip：四个标签页顶部的一行进度条；
 // - card：概览里的大进度卡（带正在看的那张缩略图）；
-// - inline：导入结果卡里的那一行。
+// - inline：导入结果卡里的那一行；
+// - row：概览“待处理”卡里的一行（图标 + 标题 + 进度 + 按钮）。
 // 面板在 status=running 时每 2 秒刷新一次（轮询在 panel.tsx，见 LABEL_POLL_MS）。
 import { Button, useRef, useState } from "@neko/plugin-ui";
 import { useStickerPreview } from "../preview";
@@ -55,7 +56,7 @@ export function LabelProgress(props: {
   key?: string;
   surface: Surface;
   control: LabelControl;
-  variant: "strip" | "card" | "inline";
+  variant: "strip" | "card" | "inline" | "row";
   disabled?: boolean;
   onShowFailed?: () => void;
   onGoSettings?: () => void;
@@ -129,6 +130,21 @@ export function LabelProgress(props: {
     ? <p className="sticker-label-note" role="status">{props.control.note}</p>
     : null;
 
+  if (props.variant === "row") {
+    const tone = view.tone === "halt" ? " is-danger" : view.tone === "paused" ? " is-warn" : view.tone === "done" ? " is-ok" : "";
+    return (
+      <li className="sticker-todo-row" aria-live="polite">
+        <span className={`sticker-todo-icon${tone}`} data-icon={view.tone === "done" ? "check" : "clock"} aria-hidden="true" />
+        <div className="sticker-todo-text">
+          <strong>{view.title}</strong>
+          {view.meta ? <small>{view.meta}</small> : null}
+          {bar}
+          {message}
+        </div>
+        {actions.length ? <div className="sticker-todo-actions">{actions}</div> : null}
+      </li>
+    );
+  }
   if (props.variant === "card") {
     return (
       <section className={`sticker-label-card is-${view.tone}`} aria-live="polite">

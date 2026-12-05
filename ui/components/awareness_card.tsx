@@ -1,24 +1,25 @@
-// Sending preferences and diagnostics share actions, not a wall of explanatory text.
+// 发送设置与运行诊断（2026-12-04 改版）：设置页“发送”分组里的配图概率、发送冷却两行（改完自动保存），
+// 以及页尾两个折叠卡（提醒间隔、运行诊断）。三种摆法：
+// - settings：只出两行设置 + 提示；
+// - advanced：只出折叠卡；
+// - status：直接摊开诊断（旧入口保留）。
 import {
   Alert,
   Button,
-  Field,
   Inline,
-  Input,
   Slider,
-  Stack,
   Text,
   useEffect,
   useRef,
   useState,
 } from "@neko/plugin-ui";
-import { callAction, extractCode, MODEL_FAILURES, SELECTION_FAILURES } from "../shared";
+import { callAction, extractCode, MODEL_FAILURES, SELECTION_FAILURES, selectionHealth } from "../shared";
 import type { Surface } from "../shared";
 
 
 export function AwarenessCard(props: {
   surface: Surface;
-  mode: "settings" | "status";
+  mode: "settings" | "advanced" | "status";
   disabled?: boolean;
   onBusyChange?: (busy: boolean) => void;
   onRefreshFailed?: () => void;
@@ -250,151 +251,177 @@ export function AwarenessCard(props: {
     </div>
   );
 
+  const commitProbability = (raw: any) => {
+    const next = Math.max(0, Math.min(100, Math.round(Number(raw))));
+    setProbabilityDraft(next);
+    if (Number.isFinite(next) && next !== configuredProbability) {
+      run("set_send_probability", { probability: next / 100 });
+    }
+  };
+  const commitCooldown = (raw: string) => {
+    const text = String(raw ?? "").trim();
+    const next = Number(text);
+    setCooldownDraft(text);
+    if (state.config?.every_reply) return;
+    if (text !== "" && Number.isFinite(next) && next >= 0 && next <= 3600 && next !== configuredCooldown) {
+      run("set_send_cooldown", { cooldown_sec: next });
+    }
+  };
+  const probabilityHint = probabilityDraft === 0
+    ? t("panel.send.probability.off", { defaultValue: "不自动配图" })
+    : probabilityDraft === 100
+      ? t("panel.send.probability.every", { defaultValue: "每轮都选图" })
+      : t("panel.send.probability.hint", {
+          defaultValue: "每条回复有多大机会配一张图。现在约每 {turns} 轮一张。",
+        }).replace("{percent}", String(probabilityDraft))
+          .replace("{turns}", String(Math.round(100 / probabilityDraft * 10) / 10));
+  const selectorAlert = hookFallback ? fallbackNotice
+    : usesSelector && attachmentStatus === "model_unbound" ? (
+      <Alert tone="info" message={t("panel.attachment.unbound", {
+        defaultValue: "“回复配图选图”没有可用的模型绑定。请在插件管理的模型配置中为它选择“使魔模型”槽位。",
+      })} />
+    ) : usesSelector && attachmentStatus === "model_unavailable" ? (
+      <Alert tone="info" message={t("panel.attachment.unavailable", {
+        defaultValue: "选图模型暂不可用，请检查网络与宿主模型连接。",
+      })} />
+    ) : usesSelector && MODEL_FAILURES.includes(attachmentStatus) ? (
+      <Alert tone="info" message={t(`panel.selection.status.${attachmentStatus}`, { defaultValue: attachmentStatus })} />
+    ) : usesSelector && ["model_timeout", "model_truncated", "invalid_result"].includes(attachmentStatus) ? (
+      <Alert tone="warning" message={t(`panel.selection.status.${attachmentStatus}`, { defaultValue: attachmentStatus })} />
+    ) : null;
+  const feedback = note
+    ? failed
+      ? <Alert tone="danger" message={note} />
+      : <p className="sticker-save-note" role="status">{note}</p>
+    : null;
+
+  if (props.mode === "settings") {
+    return (
+      <div className="sticker-settings-rows">
+        <div className="sticker-row">
+          <div className="sticker-row-text">
+            <span className="sticker-row-title">{t("fields.send_probability", { defaultValue: "配图概率" })}</span>
+            <span className="sticker-row-hint">{probabilityHint}</span>
+          </div>
+          <label className="sticker-row-control sticker-range">
+            <span className="sticker-sr-only">{t("fields.send_probability", { defaultValue: "配图概率" })}</span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={10}
+              value={String(probabilityDraft)}
+              disabled={disabled}
+              style={{ background: `linear-gradient(to right, var(--primary) ${probabilityDraft}%, rgba(148,163,184,.3) ${probabilityDraft}%)` }}
+              onInput={(event: any) => setProbabilityDraft(Number(event.target.value))}
+              onChange={(event: any) => commitProbability(event.target.value)}
+            />
+            <b>{`${probabilityDraft}%`}</b>
+          </label>
+        </div>
+        <div className="sticker-row">
+          <div className="sticker-row-text">
+            <span className="sticker-row-title">{t("panel.send.cooldown.title", { defaultValue: "发送冷却" })}</span>
+            <span className="sticker-row-hint">
+              {state.config?.every_reply
+                ? t("panel.send.cooldown.every_reply", { defaultValue: "每条回复都配图时不限制冷却。" })
+                : t("panel.send.cooldown.range", { defaultValue: "发出一张后至少隔多久再发。0 为不限制，最多 3600 秒。" })}
+            </span>
+            {!cooldownValid ? (
+              <span className="sticker-row-error" role="alert">
+                {t("panel.send.cooldown.invalid", { defaultValue: "请输入 0–3600 之间的数字" })}
+              </span>
+            ) : null}
+          </div>
+          <label className={`sticker-row-control sticker-unit-input${cooldownValid ? "" : " is-invalid"}`}>
+            <span className="sticker-sr-only">{t("fields.cooldown_sec", { defaultValue: "发送冷却（秒）" })}</span>
+            <input
+              type="number"
+              min={0}
+              max={3600}
+              step={1}
+              value={cooldownDraft}
+              aria-invalid={cooldownValid ? "false" : "true"}
+              disabled={disabled || !!state.config?.every_reply}
+              onInput={(event: any) => setCooldownDraft(String(event.target.value))}
+              onChange={(event: any) => commitCooldown(String(event.target.value))}
+            />
+            <span className="sticker-unit">{t("panel.unit.seconds", { defaultValue: "秒" })}</span>
+          </label>
+        </div>
+        {selectorAlert}
+        {usesSelector && attachmentStatus === "selecting" ? (
+          <p className="sticker-save-note">{t("panel.attachment.selecting", { defaultValue: "正在为本轮回复选图…" })}</p>
+        ) : null}
+        {feedback}
+      </div>
+    );
+  }
+  if (props.mode === "advanced") {
+    const health = selectionHealth(state, t);
+    return (
+      <div className="sticker-settings-folds">
+        {feedback}
+        {!hookManaged ? (
+          <details className="sticker-card sticker-fold">
+            <summary>
+              {t("panel.settings.advanced", { defaultValue: "高级设置" })}
+              <span className="sticker-fold-sub">{t("panel.settings.advanced_sub", { defaultValue: "配图提醒的间隔" })}</span>
+            </summary>
+            <div className="sticker-fold-body">
+              <Slider
+                value={intervalDraft}
+                min={0}
+                max={60}
+                step={1}
+                showValue
+                disabled={disabled}
+                onChange={setIntervalDraft}
+              />
+              <Inline gap={12} wrap>
+                <Text>
+                  {intervalDraft === 0
+                    ? t("panel.awareness.interval.off", { defaultValue: "提醒无时间限制" })
+                    : t("panel.awareness.interval.seconds", {
+                      defaultValue: "提醒最少间隔 {seconds} 秒",
+                    }).replace("{seconds}", String(intervalDraft))}
+                </Text>
+                <Button
+                  tone="default"
+                  disabled={disabled || intervalDraft === configuredInterval}
+                  onClick={() => {
+                    run("set_reminder_interval", { min_interval_sec: intervalDraft });
+                  }}
+                >
+                  {pending === "set_reminder_interval"
+                    ? t("panel.awareness.interval.saving", { defaultValue: "保存中" })
+                    : t("panel.awareness.interval.save", { defaultValue: "保存" })}
+                </Button>
+              </Inline>
+            </div>
+          </details>
+        ) : null}
+        <details className="sticker-card sticker-fold">
+          <summary>
+            {t("panel.settings.diagnostics", { defaultValue: "运行诊断" })}
+            <span className="sticker-fold-sub">
+              {state.enabled
+                ? t("panel.settings.diagnostics_sub", {
+                    label: health.label,
+                    defaultValue: "选图{label} · 展开看详情",
+                  })
+                : t("panel.settings.diagnostics_off", { defaultValue: "展开看详情" })}
+            </span>
+          </summary>
+          <div className="sticker-fold-body">{diagnostics}</div>
+        </details>
+      </div>
+    );
+  }
   return (
     <div className="sticker-settings">
-      {note ? <Alert tone={failed ? "danger" : "info"} message={note} /> : null}
-      {props.mode === "settings" ? (
-        <div className="sticker-preferences">
-          <section className="sticker-setting">
-            <Field label={t("fields.send_probability", { defaultValue: "配图概率" })}>
-              <Stack gap={8}>
-                <Slider
-                  value={probabilityDraft}
-                  min={0}
-                  max={100}
-                  step={10}
-                  showValue
-                  disabled={disabled}
-                  onChange={setProbabilityDraft}
-                />
-                <Inline gap={12} wrap>
-                  <Text>
-                    {probabilityDraft === 0
-                      ? t("panel.send.probability.off", { defaultValue: "不自动配图" })
-                      : probabilityDraft === 100
-                        ? t("panel.send.probability.every", { defaultValue: "每轮都选图" })
-                        : t("panel.send.probability.hint", {
-                          defaultValue: "每条回复 {percent}% 概率选图，约每 {turns} 轮一张",
-                        }).replace("{percent}", String(probabilityDraft))
-                          .replace("{turns}", String(Math.round(100 / probabilityDraft * 10) / 10))}
-                  </Text>
-                  <Button
-                    tone="default"
-                    disabled={disabled || probabilityDraft === configuredProbability}
-                    onClick={() => {
-                      run("set_send_probability", { probability: probabilityDraft / 100 });
-                    }}
-                  >
-                    {pending === "set_send_probability"
-                      ? t("panel.awareness.interval.saving", { defaultValue: "保存中" })
-                      : t("actions.set_send_probability.label", { defaultValue: "保存配图概率" })}
-                  </Button>
-                </Inline>
-              </Stack>
-            </Field>
-            {hookFallback ? fallbackNotice
-            : usesSelector && attachmentStatus === "model_unbound" ? (
-              <Alert tone="info" message={t("panel.attachment.unbound", {
-                defaultValue: "“回复配图选图”没有可用的模型绑定。请在插件管理的模型配置中为它选择“使魔模型”槽位。",
-              })} />
-            ) : usesSelector && attachmentStatus === "model_unavailable" ? (
-              <Alert tone="info" message={t("panel.attachment.unavailable", {
-                defaultValue: "选图模型暂不可用，请检查网络与宿主模型连接。",
-              })} />
-            ) : usesSelector && MODEL_FAILURES.includes(attachmentStatus) ? (
-              <Alert tone="info" message={t(`panel.selection.status.${attachmentStatus}`, { defaultValue: attachmentStatus })} />
-            ) : usesSelector && attachmentStatus === "selecting" ? (
-              <Text>{t("panel.attachment.selecting", { defaultValue: "正在为本轮回复选图…" })}</Text>
-            ) : usesSelector && ["model_timeout", "model_truncated", "invalid_result"].includes(attachmentStatus) ? (
-              <Alert tone="warning" message={t(`panel.selection.status.${attachmentStatus}`, { defaultValue: attachmentStatus })} />
-            ) : null}
-          </section>
-          <section className="sticker-setting">
-            <div className="sticker-setting-control">
-              <Field
-                label={t("fields.cooldown_sec", { defaultValue: "发送冷却（秒）" })}
-                help={t("panel.send.cooldown.range", { defaultValue: "0–3600 秒，0 为关闭" })}
-                error={!cooldownValid
-                  ? t("panel.send.cooldown.invalid", { defaultValue: "请输入 0–3600 之间的数字" })
-                  : ""}
-              >
-                <Input
-                  type="number"
-                  value={cooldownDraft}
-                  min={0}
-                  max={3600}
-                  step={1}
-                  invalid={!cooldownValid}
-                  disabled={disabled || !!state.config?.every_reply}
-                  onChange={setCooldownDraft}
-                />
-              </Field>
-              <Button
-                tone="default"
-                disabled={disabled || !!state.config?.every_reply || !cooldownValid || cooldownValue === configuredCooldown}
-                onClick={() => {
-                  if (!state.config?.every_reply && cooldownValid && cooldownValue !== configuredCooldown) {
-                    run("set_send_cooldown", { cooldown_sec: cooldownValue });
-                  }
-                }}
-              >
-                {pending === "set_send_cooldown"
-                  ? t("panel.awareness.interval.saving", { defaultValue: "保存中" })
-                  : t("actions.set_send_cooldown.label", { defaultValue: "保存发送冷却" })}
-              </Button>
-            </div>
-            <p className="sticker-setting-current">
-              {configuredCooldown === 0
-                ? t("panel.send.cooldown.off", { defaultValue: "关闭发送冷却" })
-                : t("panel.awareness.send_cooldown", {
-                  defaultValue: "当前发送冷却：{seconds} 秒",
-                }).replace("{seconds}", String(configuredCooldown))}
-            </p>
-          </section>
-          {!hookManaged ? <details className="sticker-menu sticker-advanced">
-            <summary>{t("panel.settings.advanced", { defaultValue: "高级设置" })}</summary>
-            <div className="sticker-menu-body">
-              <Field label={t("panel.awareness.min_interval_sec", { defaultValue: "提醒最小间隔（秒）" })}>
-                <Stack gap={8}>
-                  <Slider
-                    value={intervalDraft}
-                    min={0}
-                    max={60}
-                    step={1}
-                    showValue
-                    disabled={disabled}
-                    onChange={setIntervalDraft}
-                  />
-                  <Inline gap={12} wrap>
-                    <Text>
-                      {intervalDraft === 0
-                        ? t("panel.awareness.interval.off", { defaultValue: "提醒无时间限制" })
-                        : t("panel.awareness.interval.seconds", {
-                          defaultValue: "提醒最少间隔 {seconds} 秒",
-                        }).replace("{seconds}", String(intervalDraft))}
-                    </Text>
-                    <Button
-                      tone="default"
-                      disabled={disabled || intervalDraft === configuredInterval}
-                      onClick={() => {
-                        run("set_reminder_interval", { min_interval_sec: intervalDraft });
-                      }}
-                    >
-                      {pending === "set_reminder_interval"
-                        ? t("panel.awareness.interval.saving", { defaultValue: "保存中" })
-                        : t("panel.awareness.interval.save", { defaultValue: "保存" })}
-                    </Button>
-                  </Inline>
-                </Stack>
-              </Field>
-            </div>
-          </details> : null}
-          <details className="sticker-menu sticker-advanced">
-            <summary>{t("panel.settings.diagnostics", { defaultValue: "运行诊断" })}</summary>
-            <div className="sticker-menu-body">{diagnostics}</div>
-          </details>
-        </div>
-      ) : diagnostics}
+      {feedback}
+      {diagnostics}
     </div>
   );
 }
