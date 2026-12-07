@@ -105,12 +105,17 @@ def test_compact_payload_preserves_full_restrictions_and_does_not_repeat_current
 
 
 @pytest.mark.parametrize("content", [
-    '{"choice":0}', '{"choice":3}', '{"choice":true}', '{"choice":1.0}',
+    '{"choice":-1}', '{"choice":3}', '{"choice":true}', '{"choice":1.0}',
     '{"choice":"1"}', '{"choice":null}', '{"choice":1,"reason":"selected"}',
     '{"choice":"unknown"}', '```json\n{"choice":1}\n```', "[]",
 ])
 def test_compact_choices_cannot_select_outside_the_current_candidates(content):
     assert parse_reply_selection(content, [{"id": "a"}, {"id": "b"}]) == ("", "invalid_result")
+
+
+def test_zero_choice_is_the_numeric_skip_answer():
+    # 0 never selects a candidate; it is how the prefix prompt says "no image".
+    assert parse_reply_selection('{"choice":0}', [{"id": "a"}, {"id": "b"}]) == ("", "no_match")
 
 
 @pytest.mark.parametrize(("content", "expected"), [

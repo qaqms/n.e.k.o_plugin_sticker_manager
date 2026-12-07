@@ -634,8 +634,9 @@ def test_selection_prefills_answer_and_parses_continuation(tmp_path, monkeypatch
         assert (await completed(plugin))["status"] == "registered"
         messages = model.await_args.kwargs["messages"]
         assert [m["role"] for m in messages] == ["system", "user", "assistant"]
-        assert messages[-1]["content"] == reply_completed.ANSWER_PREFIX
-        assert plugin._reply_completed.snapshot()["model_result"]["prefill"] == "used"
+        # DeepSeek chat prefix completion: the trailing message is marked.
+        assert messages[-1] == {"role": "assistant", "content": reply_completed.ANSWER_PREFIX, "prefix": True}
+        assert plugin._reply_completed.snapshot()["model_result"]["prefill"] == "prefix"
         assert len(client.calls) == 1
 
     run_async(scenario())
@@ -654,6 +655,29 @@ def test_prefill_ignored_by_provider_still_parses_full_answer(tmp_path, monkeypa
     run_async(scenario())
 
 
+def test_prefix_continuation_zero_skips(tmp_path, monkeypatch, run_async):
+    plugin, _, client, model, _ = setup(tmp_path, monkeypatch)
+    model.return_value.choices[0].message.content = "0}"
+
+    async def scenario():
+        await plugin._reply_completed.maintain()
+        assert (await completed(plugin))["status"] == "no_match"
+        prompt = model.await_args.kwargs["messages"][0]["content"]
+        assert '{"choice":0}' in prompt and "拿不准也选 0" in prompt
+        assert not client.calls
+
+    run_async(scenario())
+
+
+def test_every_reply_numeric_prompt_does_not_skip_when_unsure():
+    from sticker_manager.core.attachment_selection import parse_reply_selection, reply_selection_prompt
+
+    prompt = reply_selection_prompt(numeric=True, every_reply=True)
+    assert '{"choice":0}' in prompt and "拿不准" not in prompt and "每轮配图" in prompt
+    assert parse_reply_selection('{"choice":0}', [{"id": "a"}]) == ("", "no_match")
+    assert parse_reply_selection('{"choice":-1}', [{"id": "a"}]) == ("", "invalid_result")
+
+
 def test_prefill_continuation_keywords(tmp_path, monkeypatch, run_async):
     plugin, _, client, model, _ = setup(tmp_path, monkeypatch)
     model.return_value.choices[0].message.content = '"no_match"}'
@@ -666,24 +690,61 @@ def test_prefill_continuation_keywords(tmp_path, monkeypatch, run_async):
     run_async(scenario())
 
 
-def test_rejected_prefill_retries_plainly_and_stays_off(tmp_path, monkeypatch, run_async):
+def test_gateway_refusing_prefix_mark_falls_back_to_plain_prefill(tmp_path, monkeypatch, run_async):
     plugin, _, client, model, _ = setup(tmp_path, monkeypatch)
     answer = model.return_value
-    answer.choices[0].message.content = '{"choice":1}'
-    model.side_effect = [_Rejected("upstream_request_rejected"), answer, answer]
+    answer.choices[0].message.content = "1}"
+    # The host gateway validates message fields and refuses "prefix" locally.
+    model.side_effect = [_Rejected("unsupported_parameter"), answer, answer]
 
     async def scenario():
         await plugin._reply_completed.maintain()
         assert (await completed(plugin))["status"] == "registered"
         assert model.await_count == 2
-        assert model.await_args_list[0].kwargs["messages"][-1]["role"] == "assistant"
-        assert model.await_args_list[1].kwargs["messages"][-1]["role"] == "user"
-        assert plugin._reply_completed.snapshot()["model_result"]["prefill"] == "rejected"
+        assert model.await_args_list[0].kwargs["messages"][-1].get("prefix") is True
+        assert model.await_args_list[1].kwargs["messages"][-1] == {
+            "role": "assistant", "content": reply_completed.ANSWER_PREFIX,
+        }
+        # Only the true prefix continuation uses the numeric skip answer.
+        first, second = (call.kwargs["messages"][0]["content"] for call in model.await_args_list)
+        assert '{"choice":0}' in first and "no_match" not in first
+        assert '{"choice":0}' not in second and '"no_match"' in second
+        result = plugin._reply_completed.snapshot()["model_result"]
+        assert (result["prefill"], result["prefill_rejected"]) == ("used", "prefix")
         assert plugin._reply_completed._transient_failures == 0
         client.state = {"accepted": True, "status": "submitted"}
         await plugin.on_sticker_tail()
         assert (await completed(plugin, number=2))["status"] == "registered"
+        # Stays on plain prefill for this process: no second refused request.
         assert model.await_count == 3
+        assert "prefix" not in model.await_args.kwargs["messages"][-1]
+        assert plugin._reply_completed.snapshot()["model_result"]["prefill"] == "used"
+
+    run_async(scenario())
+
+
+def test_rejected_prefill_retries_plainly_and_stays_off(tmp_path, monkeypatch, run_async):
+    plugin, _, client, model, _ = setup(tmp_path, monkeypatch)
+    answer = model.return_value
+    answer.choices[0].message.content = '{"choice":1}'
+    model.side_effect = [
+        _Rejected("unsupported_parameter"), _Rejected("upstream_request_rejected"), answer, answer,
+    ]
+
+    async def scenario():
+        await plugin._reply_completed.maintain()
+        assert (await completed(plugin))["status"] == "registered"
+        assert model.await_count == 3
+        assert model.await_args_list[0].kwargs["messages"][-1].get("prefix") is True
+        assert "prefix" not in model.await_args_list[1].kwargs["messages"][-1]
+        assert model.await_args_list[2].kwargs["messages"][-1]["role"] == "user"
+        result = plugin._reply_completed.snapshot()["model_result"]
+        assert (result["prefill"], result["prefill_rejected"]) == ("off", "plain")
+        assert plugin._reply_completed._transient_failures == 0
+        client.state = {"accepted": True, "status": "submitted"}
+        await plugin.on_sticker_tail()
+        assert (await completed(plugin, number=2))["status"] == "registered"
+        assert model.await_count == 4
         assert model.await_args.kwargs["messages"][-1]["role"] == "user"
         assert plugin._reply_completed.snapshot()["model_result"]["prefill"] == "off"
 
@@ -697,6 +758,6 @@ def test_persistent_errors_do_not_disable_prefill(tmp_path, monkeypatch, run_asy
     async def scenario():
         await plugin._reply_completed.maintain()
         assert (await completed(plugin))["status"] == "model_quota_exceeded"
-        assert model.await_count == 1 and plugin._reply_completed._prefill is True
+        assert model.await_count == 1 and plugin._reply_completed._prefill_level == 0
 
     run_async(scenario())

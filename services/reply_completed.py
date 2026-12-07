@@ -14,9 +14,9 @@ from typing import Any
 from ..core.attachment_selection import (
     MODEL_USAGE,
     PERSISTENT_MODEL_FAILURES,
-    REPLY_SELECTION_PROMPT,
     model_error_status,
     parse_reply_selection,
+    reply_selection_prompt,
     request_rejected,
     selection_candidates,
     selection_payload,
@@ -41,13 +41,32 @@ _TEXT_ONLY = (
 )
 # How often to pick is decided before the model call (send.probability), so the
 # prompt only judges fit, as in the reference meme manager's selector mode.
-_SELECTION_GUIDANCE = "本轮需要判断是否配图：有贴切的图就选一张；候选都不贴切、会歪曲原意时跳过。"
 _RNG = random.SystemRandom()
 # Start the answer for the model. Reasoning models such as the host's free
 # familiar model otherwise think for hundreds of tokens (often past the host's
 # 15 s callback limit); continuing from this prefix they answer in ~2 tokens.
 # Providers that ignore the prefix still answer with the whole JSON object.
 ANSWER_PREFIX = '{"choice":'
+# How the answer prefix is sent, best first. DeepSeek (which now serves the
+# host's free familiar model) only continues a trailing assistant message
+# marked "prefix": true (chat prefix completion); unmarked, it treats the
+# message as history and still thinks ~100-500 tokens before answering. With
+# the mark it answers in 2 tokens and 0 reasoning (measured 2026-12-06: about
+# 0.9 s instead of 1.8 s). The host gateway may refuse the extra field, and a
+# provider may refuse a trailing assistant message at all: each refusal steps
+# down once for this process and retries within the same time limit.
+PREFILL_MODES = ("prefix", "plain", "off")
+# Diagnostics value for the mode a request was answered with.
+_PREFILL_LABEL = {"prefix": "prefix", "plain": "used", "off": "off"}
+
+
+def _prefill_messages(messages, mode):
+    if mode == "off":
+        return messages
+    prefill = {"role": "assistant", "content": ANSWER_PREFIX}
+    if mode == "prefix":
+        prefill["prefix"] = True
+    return [*messages, prefill]
 
 
 class ReplyCompletedAttachment:
@@ -73,9 +92,9 @@ class ReplyCompletedAttachment:
         self._transient_failures = 0
         self._retry_at = 0.0
         self._probe_passed = False
-        # Cleared for this process when the bound provider rejects a request
-        # that ends with the assistant answer prefix.
-        self._prefill = True
+        # Index into PREFILL_MODES; steps down for this process when the
+        # gateway or provider rejects the request shape.
+        self._prefill_level = 0
 
     @property
     def managed(self):
@@ -108,46 +127,46 @@ class ReplyCompletedAttachment:
         return {"status": status}
 
     async def _select(self, text, history, rows, settings):
-        prompt = REPLY_SELECTION_PROMPT
-        if settings.send.every_reply:
-            prompt += "每轮配图：普通聊天优先选一张最接近的简单表情；只有候选全都冲突时才 no_match。"
-        else:
-            prompt += _SELECTION_GUIDANCE
         started = time.monotonic()
         payload = json.dumps(
             selection_payload(text, history, rows), ensure_ascii=False, separators=(",", ":"),
         )
         self.last_model_result = {
             "candidate_count": len(rows), "max_tokens": SELECTION_MAX_TOKENS,
-            "input_chars": len(prompt) + len(payload),
         }
         try:
             async with asyncio.timeout(SELECTION_TIMEOUT):
                 client = await self.plugin.ctx.models.get_client()
-                messages = [
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": payload},
-                ]
-                prefilled = self._prefill
-                try:
-                    response = await client.chat.completions.create(
-                        model=MODEL_USAGE, stream=False, max_tokens=SELECTION_MAX_TOKENS,
-                        messages=[*messages, {"role": "assistant", "content": ANSWER_PREFIX}] if prefilled else messages,
+                while True:
+                    mode = PREFILL_MODES[self._prefill_level]
+                    # A true prefix continuation answers without reasoning and
+                    # needs the numeric skip answer (see the prompt's note).
+                    prompt = reply_selection_prompt(
+                        numeric=mode == "prefix", every_reply=settings.send.every_reply,
                     )
-                except Exception as exc:
-                    if not (prefilled and request_rejected(exc)):
-                        raise
-                    # The provider refuses a trailing assistant message; ask
-                    # plainly from now on (slower on reasoning models).
-                    self._prefill = prefilled = False
-                    self.last_model_result["prefill"] = "rejected"
-                    response = await client.chat.completions.create(
-                        model=MODEL_USAGE, stream=False, max_tokens=SELECTION_MAX_TOKENS, messages=messages,
-                    )
+                    self.last_model_result["input_chars"] = len(prompt) + len(payload)
+                    messages = [
+                        {"role": "system", "content": prompt},
+                        {"role": "user", "content": payload},
+                    ]
+                    try:
+                        response = await client.chat.completions.create(
+                            model=MODEL_USAGE, stream=False, max_tokens=SELECTION_MAX_TOKENS,
+                            messages=_prefill_messages(messages, mode),
+                        )
+                        break
+                    except Exception as exc:
+                        if mode == "off" or not request_rejected(exc):
+                            raise
+                        # The gateway refuses the prefix mark, or the provider
+                        # a trailing assistant message: step down for good.
+                        self._prefill_level += 1
+                        self.last_model_result["prefill_rejected"] = mode
+            prefilled = mode != "off"
             choices = getattr(response, "choices", None)
             choice = choices[0] if choices else None
             content = getattr(getattr(choice, "message", None), "content", None)
-            self.last_model_result.setdefault("prefill", "used" if prefilled else "off")
+            self.last_model_result["prefill"] = _PREFILL_LABEL[mode]
             finish = getattr(choice, "finish_reason", None)
             usage = getattr(response, "usage", None)
             details = getattr(usage, "completion_tokens_details", None)
@@ -389,10 +408,11 @@ class ReplyCompletedAttachment:
             return result
         finally:
             self.plugin.logger.info(
-                "sticker reply selection: status={} duration_ms={} finish_reason={} output_chars={} prefill={}",
+                "sticker reply selection: status={} duration_ms={} finish_reason={} output_chars={} prefill={} prefill_rejected={} reasoning_tokens={}",
                 self.status, self.last_model_result.get("duration_ms", 0),
                 self.last_model_result.get("finish_reason", ""), self.last_model_result.get("output_chars", 0),
-                self.last_model_result.get("prefill", ""),
+                self.last_model_result.get("prefill", ""), self.last_model_result.get("prefill_rejected", ""),
+                self.last_model_result.get("reasoning_tokens"),
             )
             with self._lock:
                 self._tasks.pop(role, None)

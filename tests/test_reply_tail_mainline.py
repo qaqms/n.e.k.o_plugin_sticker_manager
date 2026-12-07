@@ -135,6 +135,31 @@ def test_large_original_uses_tail_budget_with_copy_for_ordinary_delivery(
     assert plugin._library.get(sticker.id).use_count == 1
 
 
+@pytest.mark.parametrize("copy_fits", [True, False])
+def test_animation_over_host_pixel_ceiling_uses_copy_or_is_refused(tmp_path, run_async, copy_fits):
+    # Within the byte budget, but 77 frames of 500 x 500: the host would log
+    # "over the pixel decode limit" and silently drop it after registration.
+    plugin, host, client, _ = setup(tmp_path)
+    original = animated_webp(1024, width=500, height=500, frames=77)
+    # A copy is only used when it fits too: 70 x 500 x 500 is still over.
+    variant = (
+        animated_webp(512, width=250, height=250, frames=77) if copy_fits
+        else animated_webp(8, width=500, height=500, frames=70)
+    )
+    sticker, error = plugin._library.add(data=original, desc="big animation", tags=[])
+    assert not error
+    plugin._library.import_pack(make_pack(tmp_path / "pack.zip", original, variant))
+    assert plugin._library.has_delivery(sticker)
+
+    result = run_async(send(plugin, sticker))
+    if copy_fits:
+        assert result.ok and result.queued
+        assert client.calls[0][3] == [{"type": "image", "data": variant, "mime": "image/webp"}]
+    else:
+        assert not result.ok and result.code == "sticker_too_large"
+        assert not client.calls and not host.push.calls
+
+
 @pytest.mark.parametrize("extra_bytes", [0, 1])
 def test_tail_original_budget_has_a_bounded_edge(tmp_path, run_async, extra_bytes):
     plugin, host, client, _ = setup(tmp_path, gif=True)

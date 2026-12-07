@@ -39,7 +39,7 @@ from typing import Any
 
 from ..core.catalog import Sticker, detect_image_format
 from ..core.configuration import StickerManagerSettings
-from ..core.media import preserves_animation
+from ..core.media import fits_host_inline, preserves_animation
 from .library import Library
 from .turn_end import EndTicket, TurnEndLogs
 
@@ -348,10 +348,11 @@ class Sender:
         inline_budget = (
             _HOST_REPLY_TAIL_INLINE_MAX_BYTES if host_client is not None else settings.send.inline_max_bytes
         )
-        if len(data) > inline_budget and preserves_animation(data, mime):
-            # 原图放得下就永远发原图；只有动图超了这条通道的预算，才换导入套图包时存下的 WebP 发送副本。
+        if preserves_animation(data, mime) and (len(data) > inline_budget or not fits_host_inline(data, mime)):
+            # 原图放得下就永远发原图；只有动图超了这条通道的字节预算，或超了宿主的解码上限
+            # （帧数 × 画布像素，宿主只记警告就丢图），才换导入套图包时存下的 WebP 发送副本。
             variant = await asyncio.to_thread(self._library.delivery_for, sticker)
-            if variant is not None and len(variant) <= inline_budget:
+            if variant is not None and len(variant) <= inline_budget and fits_host_inline(variant, "image/webp"):
                 data = variant
                 mime = "image/webp"
                 self._log(f"delivery copy: id={sticker.id} bytes={len(data)}")
@@ -886,8 +887,9 @@ class Sender:
         if inline_budget is None:
             inline_budget = settings.send.inline_max_bytes
         if preserves_animation(data, mime) and not settings.send.animated_via_upload:
-            # GIF and animated WebP must keep their original bytes.
-            if len(data) > inline_budget:
+            # GIF and animated WebP must keep their original bytes. The host
+            # silently drops animation over its decode ceiling, so refuse here.
+            if len(data) > inline_budget or not fits_host_inline(data, mime):
                 return None
             return {"type": "image", "data": data, "mime": mime}
         if len(data) <= inline_budget:
