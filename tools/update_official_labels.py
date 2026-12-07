@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from bundled_media import open_pack
+from bundled_media import OFFICIAL_SOURCE, open_pack
 
 
 def update_labels(source: Path, labels: Path, target: Path) -> dict:
@@ -61,7 +61,7 @@ def update_labels(source: Path, labels: Path, target: Path) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     root = Path(__file__).resolve().parents[1]
-    parser.add_argument("--source", type=Path, default=root / "official/official_pack.zip")
+    parser.add_argument("--source", type=Path, default=OFFICIAL_SOURCE)
     parser.add_argument("--labels", type=Path, default=root / "tools/official_labels_v3.json")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()

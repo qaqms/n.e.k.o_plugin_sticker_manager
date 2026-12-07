@@ -222,9 +222,11 @@ def build_official_pack(
 
 
 def main() -> int:
+    from bundled_media import OFFICIAL_SOURCE
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=ROOT.parent / "GIF")
-    parser.add_argument("--template", type=Path, default=ROOT / "official" / "official_pack.zip")
+    parser.add_argument("--template", type=Path, default=OFFICIAL_SOURCE)
     parser.add_argument("--out", type=Path, default=ROOT.parent / "dist" / "official_original_pack.zip")
     parser.add_argument("--version", type=int)
     parser.add_argument("--report", type=Path)

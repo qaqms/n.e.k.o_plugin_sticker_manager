@@ -98,7 +98,7 @@ def collect_plugin_files() -> list[Path]:
             add_dir(target)
         elif target.is_file():
             picked.append(target)
-    # 2026-12-03：官方表情包不再随插件分发（official/ 只是套图包的源文件，见 tools/export_official_pack.py）。
+    # 2026-12-03：官方表情包不再随插件分发（源文件已移出仓库，见 tools/export_official_pack.py）。
     return sorted(set(picked), key=lambda p: p.relative_to(ROOT).as_posix())
 
 

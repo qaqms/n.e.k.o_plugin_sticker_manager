@@ -88,7 +88,8 @@ Windows 默认存储布局（以宿主实际选定的存储根为准）：
 
 插件不再内置官方图，也不再在启动时播种或刷新标签。官方图以独立套图包发放：
 
-- 「官方表情包.zip」：由 `official/` 源文件导出（`uv run python tools/export_official_pack.py`，产物默认写到 `../dist/`），
+- 「官方表情包.zip」：由官方源文件导出（2026-12-07 起不在本仓库，默认放在仓外 `../market/src/official/`，
+  可用环境变量 `STICKER_OFFICIAL_SOURCE` 指向别处）（`uv run python tools/export_official_pack.py`，产物默认写到 `../dist/`），
   自带收藏区「官方表情包」、22 类分类说明、逐张梗义，超过 360KiB 的动图附带 WebP 发送副本；
 - 「官方表情包1号.zip」：另一套 698 张的收藏，同样形状。
 
@@ -96,21 +97,22 @@ Windows 默认存储布局（以宿主实际选定的存储根为准）：
 但会给已有的图补上发送副本——从旧版（内置官方图）升级的用户再导一次「官方表情包.zip」即可补齐。
 条目上的 `legacy_sha256` 让旧版内置时的图片版本也被认作重复，不会多收一份。
 
-改官方包标签或图片时：改 `official/` 源文件（`tools/update_official_labels.py` / `split_official_pack.py`），
+改官方包标签或图片时：改仓外的官方源文件（`tools/update_official_labels.py` / `split_official_pack.py`），
 再重新导出套图包；已经导入的用户想要新标签需要自己改或删掉重导（导入不会覆盖已有条目的文本）。
 
 ## 默认素材的取舍
 
 GitHub 普通 Git 的单文件限制为 100MiB，而完整素材 ZIP 约 113.66MiB。
-因此仓库（2026-12-03 起只有仓库，安装包不再携带）提供 `official_pack.zip.part001`（64MiB）、
-`official_pack.zip.part002`（约 49.66MiB）和 `official_pack.zip.parts.json`。
+因此源文件拆成 `official_pack.zip.part001`（64MiB）、`official_pack.zip.part002`（约 49.66MiB）
+和 `official_pack.zip.parts.json`。2026-12-03 起安装包不再携带；2026-12-07 起源码仓库也不再携带，
+只在维护者本机的 `../market/src/official/` 保存，用到它的测试在文件缺席时自动跳过。
 清单记录总大小、整体 SHA256 和逐片 SHA256。插件按需读取这份逻辑 ZIP，
 不修改代码安装目录、不落盘重组大文件、不引入外部下载或 Git LFS。
 旧版单 ZIP 仍可读取，用户导出仍是单个常规套图 ZIP。
 
 分片前后逻辑 ZIP 的 SHA256 一致，素材 `pack_version` 不因存储拆分而递增。
-重新构建素材后，在插件源码根运行以下命令生成分片；原始大 ZIP 放在 `dist`，
-不要提交或放回运行目录，验收必须覆盖实际分片路径：
+重新构建素材后，在插件源码根运行以下命令生成分片（默认写到 `../market/src/official/`）；
+原始大 ZIP 放在 `dist`，不要提交：
 
 ```powershell
 uv run python tools/split_official_pack.py ../dist/official_original_pack.zip

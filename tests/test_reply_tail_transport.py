@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from conftest import FakeHostContext, build_plugin, ensure_sdk_stub
+from conftest import FakeHostContext, build_plugin, ensure_sdk_stub, official_pack
 from sticker_manager.core.configuration import SendSettings, StickerManagerSettings
 from sticker_manager.services.bundled_pack import open_pack
 
@@ -96,7 +96,7 @@ def test_actual_sender_sdk_host_transport(tmp_path, run_async, monkeypatch, host
     )
     gif_bytes = image.getvalue()
     if image_source == "largest_official":
-        pack = Path(__file__).resolve().parents[1] / "official/official_pack.zip"
+        pack = official_pack()
         with open_pack(pack) as archive:
             rows = json.loads(archive.read("manifest.json"))["stickers"]
             row = max(rows, key=lambda row: archive.getinfo("stickers/" + row["file"]).file_size)

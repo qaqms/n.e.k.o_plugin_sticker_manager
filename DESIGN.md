@@ -98,8 +98,9 @@
 ## Current Pack And Send-Copy Contract (2026-12-03)
 
 - 插件不再内置图片、不再首启播种：`seed_official` / `refresh_official_labels` / `zone_restore_official`、
-  `zones[].builtin`、`OfficialDelivery`、`official_assets` 全部删除。`official/` 分片只是「官方表情包.zip」
-  的源文件（测试与标签维护用），由 `tools/export_official_pack.py` 导出，**不进安装包**。
+  `zones[].builtin`、`OfficialDelivery`、`official_assets` 全部删除。官方分片只是「官方表情包.zip」
+  的源文件（测试与标签维护用），由 `tools/export_official_pack.py` 导出，**不进安装包**；
+  2026-12-07 起也移出源码仓库，默认在仓外 `../market/src/official/`（`STICKER_OFFICIAL_SOURCE` 可改），缺席时相关测试跳过。
   catalog 顶层旧键 `official_seeded` / `official_pack_version` 只原样读进写回（降级回旧版不会再播一遍）。
 - 发送副本是所有套图包的通用能力：条目 `delivery_file`（包内 `delivery/`）+ 可选 `delivery_sha256`，
   只认 WebP、≤ `DELIVERY_MAX_BYTES`（360KiB）。导入时按**原图内容指纹**存到 `<库>/delivery/<sha>.webp`；

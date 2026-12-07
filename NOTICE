@@ -4,9 +4,9 @@ Copyright 2026 qaqms
 The plugin's original source code, documentation and configuration are
 licensed under the Apache License, Version 2.0. See LICENSE.
 
-Bundled images and their derivatives in the logical official/official_pack.zip
-archive (shipped as .partNNN files and a .parts.json manifest) are
-not licensed by this source-code license. See MEDIA_NOTICE.md for scope.
+Images and their derivatives in the logical official/official_pack.zip
+archive (kept outside this repository since 2026-12-07; earlier commits
+contain it as .partNNN files) are not licensed by this source-code license. See MEDIA_NOTICE.md for scope.
 
 This plugin uses the public SDK interfaces of Project N.E.K.O.
 The host and its SDK are separate projects with their own licenses.

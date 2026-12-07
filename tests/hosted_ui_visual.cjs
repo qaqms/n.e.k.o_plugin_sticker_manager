@@ -20,14 +20,14 @@ const ts = createRequire(path.join(tsModules, "__visual__.cjs"))("typescript");
 const { chromium } = createRequire(path.join(modules, "__visual__.cjs"))("playwright");
 const kit = path.join(host, "frontend/plugin-manager/src/components/plugin/hosted/ui-kit");
 const fixture = JSON.parse(execFileSync(python, ["-c", `
-import base64, importlib.util, io, json
+import base64, importlib.util, io, json, os
 from pathlib import Path
 from PIL import Image
 spec = importlib.util.spec_from_file_location("bundled", "services/bundled_pack.py")
 bundled = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bundled)
 rows, images, groups = [], {}, []
-with bundled.open_pack(Path("official/official_pack.zip")) as archive:
+with bundled.open_pack(Path(os.environ.get("STICKER_OFFICIAL_SOURCE") or "../market/src/official/official_pack.zip")) as archive:
     manifest = json.loads(archive.read("manifest.json"))
     for group in manifest["groups"]:
         selected = [row for row in manifest["stickers"] if row["group"] == group["name"]][:8]

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import logging
+import os
 import sys
 import time as _real_time
 import types
@@ -42,6 +43,23 @@ if _TESTS_DIR not in sys.path:
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_NAME = "sticker_manager"
+
+# 官方表情包源文件（190 张、分片保存）2026-12-07 起不在插件仓库里，默认放在仓外
+# market/src/official/；用它的测试在文件缺席时跳过（CI 与只拉源码的人不必下 114MB）。
+OFFICIAL_PACK = Path(
+    os.environ.get("STICKER_OFFICIAL_SOURCE")
+    or ROOT.parent / "market" / "src" / "official" / "official_pack.zip"
+)
+_OFFICIAL_PRESENT = OFFICIAL_PACK.exists() or OFFICIAL_PACK.with_name(OFFICIAL_PACK.name + ".parts.json").exists()
+_OFFICIAL_SKIP = "official pack source not present; set STICKER_OFFICIAL_SOURCE"
+requires_official_pack = pytest.mark.skipif(not _OFFICIAL_PRESENT, reason=_OFFICIAL_SKIP)
+
+
+def official_pack() -> Path:
+    """Path of the official source pack, or skip the calling test when it is absent."""
+    if not _OFFICIAL_PRESENT:
+        pytest.skip(_OFFICIAL_SKIP)
+    return OFFICIAL_PACK
 
 
 # ---------------------------------------------------------------------------

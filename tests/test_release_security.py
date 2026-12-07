@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import PNG_BYTES
+from conftest import PNG_BYTES, official_pack
 from sticker_manager.services import lanlan, local_http, pack_io, tool_watch
 from sticker_manager.services.bundled_pack import open_pack
 from sticker_manager.services.library import Library
@@ -166,7 +166,7 @@ def test_secret_signatures_detect_known_bad_synthetic_inputs():
 
 
 def test_official_archive_contains_only_declared_media():
-    with open_pack(ROOT / "official/official_pack.zip") as archive:
+    with open_pack(official_pack()) as archive:
         manifest = json.loads(pack_io.read_pack_manifest(archive))
         expected = {"manifest.json"}
         for row in manifest["stickers"]:

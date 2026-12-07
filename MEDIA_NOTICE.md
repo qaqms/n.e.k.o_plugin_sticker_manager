@@ -6,8 +6,8 @@
 ## 官方收藏
 
 逻辑素材包 `official/official_pack.zip` 内的 190 张原始图片及其发送版、缩略图或其他衍生图片，
-在源码仓库中以 `official/official_pack.zip.partNNN` 分片和 `official_pack.zip.parts.json` 清单保存，
-不因为与源码一同提供而取得 Apache-2.0 许可。自 2026-12-03 起这批图不再随插件安装包分发，
+以 `official_pack.zip.partNNN` 分片和 `official_pack.zip.parts.json` 清单保存，不取得 Apache-2.0 许可。
+2026-12-07 起这批源文件移出源码仓库，只由维护者在仓外保存（早期提交的历史里仍有）。自 2026-12-03 起这批图不再随插件安装包分发，
 改为单独发放的套图包「官方表情包.zip」（由 `tools/export_official_pack.py` 从上述源文件导出）；
 「官方表情包1号.zip」同样单独发放。两者都不在源码许可范围内。格式转换、压缩和重新打包不会产生
 原素材的再分发权。本声明没有为任何素材确认权属、来源或授予再分发许可。

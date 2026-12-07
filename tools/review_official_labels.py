@@ -7,7 +7,7 @@ import io
 import json
 from pathlib import Path
 
-from bundled_media import open_pack
+from bundled_media import OFFICIAL_SOURCE, open_pack
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -48,7 +48,7 @@ def review(pack: Path, output: Path, ids: str = "") -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pack", type=Path, default=Path(__file__).resolve().parents[1] / "official/official_pack.zip")
+    parser.add_argument("--pack", type=Path, default=OFFICIAL_SOURCE)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ids", default="")
     args = parser.parse_args()

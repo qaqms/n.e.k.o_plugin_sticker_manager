@@ -40,7 +40,7 @@
 `tools/official_labels_v3.json` 是这轮人工标注源。
 `tools/review_official_labels.py` 生成开发用抽帧图；
 `tools/update_official_labels.py` 只重建 manifest，保留媒体成员原始字节，
-再由 `tools/split_official_pack.py` 生成随包分片。
+再由 `tools/split_official_pack.py` 生成分片（2026-12-07 起存放在仓外）。
 正常升级通过现有内容版本和指纹配对，仅更新官方区现有图片的未手改字段。
 
 ## 边界与验收

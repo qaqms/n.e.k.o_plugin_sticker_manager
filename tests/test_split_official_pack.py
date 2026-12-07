@@ -3,6 +3,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+from conftest import official_pack
+
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("sticker_split_builder", ROOT / "tools/split_official_pack.py")
 splitter = importlib.util.module_from_spec(SPEC)
@@ -27,7 +29,7 @@ def test_split_preserves_exact_archive_bytes_and_checksums(tmp_path):
 
 
 def test_bundled_chunks_fit_github_and_match_reviewed_v3_archive():
-    folder = ROOT / "official"
+    folder = official_pack().parent
     manifest = json.loads((folder / "official_pack.zip.parts.json").read_text(encoding="utf-8"))
     digest = hashlib.sha256()
     total = 0

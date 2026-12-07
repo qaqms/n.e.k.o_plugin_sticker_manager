@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
-from conftest import PNG_BYTES, FakeHostContext, build_plugin
+from conftest import PNG_BYTES, FakeHostContext, build_plugin, official_pack
 from sticker_manager.core.catalog import (
     SELECTION_MATCH_RULE,
     Sticker,
@@ -20,7 +20,6 @@ from sticker_manager.core.tool_surface import STANDING_MATCH_RULE, build_send_to
 from sticker_manager.services.bundled_pack import open_pack
 
 ROOT = Path(__file__).resolve().parents[1]
-PACK = ROOT / "official/official_pack.zip"
 
 
 def _setup(tmp_path):
@@ -491,7 +490,7 @@ def test_agent_candidates_and_both_registered_tools_keep_selection_private(tmp_p
 
 def test_reviewed_builtin_labels_match_shipped_pack_and_keep_role_distinctions():
     reviewed = json.loads((ROOT / "tools/official_labels_v3.json").read_text(encoding="utf-8"))
-    with open_pack(PACK) as archive:
+    with open_pack(official_pack()) as archive:
         manifest = json.loads(archive.read("manifest.json"))
     assert manifest["pack_version"] == reviewed["pack_version"] == 3
     rows = {row["file"].split("_", 1)[0]: row for row in manifest["stickers"]}
@@ -533,7 +532,7 @@ def test_live_tea_and_anticipation_mismatches_against_reviewed_official_pack():
 
 @pytest.fixture
 def official_intent_pool():
-    with open_pack(PACK) as archive:
+    with open_pack(official_pack()) as archive:
         manifest = json.loads(archive.read("manifest.json"))
     return [
         Sticker.from_dict({**row, "id": row["file"].split("_", 1)[0]})

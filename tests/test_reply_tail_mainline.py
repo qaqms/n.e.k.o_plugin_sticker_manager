@@ -2,10 +2,9 @@
 
 import json
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
-from conftest import GIF_BYTES, PNG_BYTES
+from conftest import GIF_BYTES, PNG_BYTES, official_pack
 from sticker_manager.core.catalog import content_sha256
 from sticker_manager.services.bundled_pack import open_pack
 from test_delivery import make_pack
@@ -194,7 +193,7 @@ def test_larger_original_budget_is_only_for_supported_tail(tmp_path, run_async, 
 
 def test_all_bundled_originals_reach_tail_without_reencoding(tmp_path, run_async):
     plugin, host, client, _ = setup(tmp_path, cooldown_sec=0)
-    pack = Path(__file__).resolve().parents[1] / "official/official_pack.zip"
+    pack = official_pack()
     assert plugin._library.import_pack(pack)["imported"] == 190
     with open_pack(pack) as archive:
         manifest = json.loads(archive.read("manifest.json"))

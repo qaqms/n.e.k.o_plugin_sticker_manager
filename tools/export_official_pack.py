@@ -1,4 +1,4 @@
-"""把仓库里的官方表情包源文件（official/ 分片）导出成用户导入用的「官方表情包.zip」。
+"""把官方表情包源文件（仓外 market/src/official/ 分片，见 bundled_media.OFFICIAL_SOURCE）导出成用户导入用的「官方表情包.zip」。
 
 2026-12-03 起插件不再内置这批图：源文件留在仓库里给测试和标签维护用（review/update_official_labels），
 发给用户的是这个工具产出的独立套图包——和「官方表情包1号」同一种形状：自带收藏区、分好类、逐张梗义，
@@ -24,10 +24,10 @@ import zipfile
 from pathlib import Path
 
 from add_delivery_copies import add_copies
-from bundled_media import open_pack
+from bundled_media import OFFICIAL_SOURCE, open_pack
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "official" / "official_pack.zip"
+SOURCE = OFFICIAL_SOURCE
 PACK_NAME = "官方表情包"
 ZONE_DESC = "表情包管理插件整理好的 190 张官方收藏（原先随插件内置），分好 22 类、逐张写了梗义；大动图附带发送副本。"
 KEEP_FIELDS = (

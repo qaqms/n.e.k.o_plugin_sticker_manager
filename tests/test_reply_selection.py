@@ -2,9 +2,9 @@
 
 import json
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
+from conftest import official_pack
 from sticker_manager.core.attachment_selection import (
     parse_reply_selection,
     selection_candidates,
@@ -28,8 +28,7 @@ from sticker_manager.services.bundled_pack import open_pack
     ("这太好笑了，哈哈哈哈！", {"089"}),
 ])
 def test_bundled_sentence_cases_recall_a_relevant_candidate(reply, expected):
-    root = Path(__file__).resolve().parents[1]
-    with open_pack(root / "official/official_pack.zip") as archive:
+    with open_pack(official_pack()) as archive:
         manifest = json.loads(archive.read("manifest.json"))
     pool = [Sticker.from_dict({**row, "id": row["file"].split("_", 1)[0]}) for row in manifest["stickers"]]
     rows = selection_candidates(pool, reply, set(), parse_manifest_groups(manifest))[:16]

@@ -1,18 +1,19 @@
-"""官方表情包源文件（official/ 分片）走通用套图包通道的端到端门（2026-12-03 起不再随插件内置）。"""
+"""官方表情包源文件（仓外分片，见 conftest.OFFICIAL_PACK）走通用套图包通道的端到端门（2026-12-03 起不再随插件内置）。"""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-from conftest import FakeHostContext, build_plugin
+from conftest import OFFICIAL_PACK, FakeHostContext, build_plugin, requires_official_pack
 from sticker_manager.core.catalog import content_sha256, detect_image_format
 from sticker_manager.core.configuration import SendSettings, StickerManagerSettings
 from sticker_manager.services.bundled_pack import open_pack
 from sticker_manager.services.library import Library
 
 ROOT = Path(__file__).resolve().parents[1]
-PACK = ROOT / "official" / "official_pack.zip"
+PACK = OFFICIAL_PACK
+pytestmark = requires_official_pack
 
 
 def test_source_pack_originals_and_copies_are_intact():

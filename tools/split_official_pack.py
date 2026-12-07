@@ -43,9 +43,11 @@ def split_pack(source: Path, destination: Path, *, chunk_bytes: int = CHUNK_BYTE
 
 
 def main() -> int:
+    from bundled_media import OFFICIAL_SOURCE
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1] / "official")
+    parser.add_argument("--out", type=Path, default=OFFICIAL_SOURCE.parent)
     args = parser.parse_args()
     print(split_pack(args.source, args.out))
     return 0
