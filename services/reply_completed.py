@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import random
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import suppress
 from dataclasses import replace
 from typing import Any
@@ -14,12 +13,14 @@ from typing import Any
 from ..core.attachment_selection import (
     MODEL_USAGE,
     PERSISTENT_MODEL_FAILURES,
+    directory_rows,
     model_error_status,
     parse_reply_selection,
     reply_selection_prompt,
     request_rejected,
-    selection_candidates,
-    selection_payload,
+    row_label,
+    selection_message,
+    selection_mood,
 )
 from .local_http import read_local_json
 
@@ -44,14 +45,16 @@ _TEXT_ONLY = (
 _RNG = random.SystemRandom()
 # Start the answer for the model. Reasoning models such as the host's free
 # familiar model otherwise think for hundreds of tokens (often past the host's
-# 15 s callback limit); continuing from this prefix they answer in ~2 tokens.
+# 15 s callback limit); continuing from this prefix they answer in ~7 tokens.
 # Providers that ignore the prefix still answer with the whole JSON object.
-ANSWER_PREFIX = '{"choice":'
+ANSWER_PREFIX = '{"mood":"'
+# How many past selections the panel can show (memory only).
+RECENT_SELECTIONS = 20
 # How the answer prefix is sent, best first. DeepSeek (which now serves the
 # host's free familiar model) only continues a trailing assistant message
 # marked "prefix": true (chat prefix completion); unmarked, it treats the
 # message as history and still thinks ~100-500 tokens before answering. With
-# the mark it answers in 2 tokens and 0 reasoning (measured 2026-12-06: about
+# the mark it answers with 0 reasoning (measured 2026-12-06: about
 # 0.9 s instead of 1.8 s). The host gateway may refuse the extra field, and a
 # provider may refuse a trailing assistant message at all: each refusal steps
 # down once for this process and retries within the same time limit.
@@ -86,6 +89,7 @@ class ReplyCompletedAttachment:
         self.received = self.attempts = self.sent = self.registered = 0
         self.legacy_tools = {}
         self.last_model_result = {}
+        self._recent = deque(maxlen=RECENT_SELECTIONS)
         # Set when the selection model keeps failing; maintain() then hands
         # sending back to chat tools ("fallback") and retries the model later.
         self.fallback_reason = ""
@@ -109,6 +113,7 @@ class ReplyCompletedAttachment:
                 "reply_gap": max(self._gaps.values(), default=0),
                 "model_result": dict(self.last_model_result),
                 "fallback_reason": self.fallback_reason,
+                "recent": [dict(record) for record in reversed(self._recent)],
             }
 
     def invalidate(self, *, closing=False):
@@ -128,23 +133,17 @@ class ReplyCompletedAttachment:
 
     async def _select(self, text, history, rows, settings):
         started = time.monotonic()
-        payload = json.dumps(
-            selection_payload(text, history, rows), ensure_ascii=False, separators=(",", ":"),
-        )
+        payload = selection_message(text, history, rows)
+        prompt = reply_selection_prompt(every_reply=settings.send.every_reply)
         self.last_model_result = {
             "candidate_count": len(rows), "max_tokens": SELECTION_MAX_TOKENS,
+            "input_chars": len(prompt) + len(payload),
         }
         try:
             async with asyncio.timeout(SELECTION_TIMEOUT):
                 client = await self.plugin.ctx.models.get_client()
                 while True:
                     mode = PREFILL_MODES[self._prefill_level]
-                    # A true prefix continuation answers without reasoning and
-                    # needs the numeric skip answer (see the prompt's note).
-                    prompt = reply_selection_prompt(
-                        numeric=mode == "prefix", every_reply=settings.send.every_reply,
-                    )
-                    self.last_model_result["input_chars"] = len(prompt) + len(payload)
                     messages = [
                         {"role": "system", "content": prompt},
                         {"role": "user", "content": payload},
@@ -193,6 +192,7 @@ class ReplyCompletedAttachment:
             if prefilled and isinstance(content, str) and not content.lstrip().startswith(("{", "```")):
                 # The model continued our prefix; parse the whole object.
                 content = ANSWER_PREFIX + content
+            self.last_model_result["mood"] = selection_mood(content)
             return parse_reply_selection(content, rows)
         finally:
             self.last_model_result["duration_ms"] = round((time.monotonic() - started) * 1000)
@@ -204,9 +204,9 @@ class ReplyCompletedAttachment:
         if not self.plugin._library.load().ok:
             return {"status": "library_unavailable"}
         text = "太好了！听到这个消息我也很开心！"
-        rows = selection_candidates(
+        rows = directory_rows(
             self.plugin._library.active_pool(), text, set(), self.plugin._library.group_descs(),
-        )[:16]
+        )
         if not rows:
             return {"status": "empty_candidates"}
         try:
@@ -394,39 +394,43 @@ class ReplyCompletedAttachment:
                 return self._note("probability_skip")
             epoch = self._epoch
             self._tasks[role] = (asyncio.get_running_loop(), asyncio.current_task())
+            # What was judged and picked, never the conversation itself.
+            record = {"at": time.time(), "role": role, "mood": "", "id": "", "picked": "", "group": "", "status": ""}
         try:
             try:
-                result = await self._choose(role, text, history, dict(context), settings, epoch, version)
+                result = await self._choose(role, text, history, dict(context), settings, epoch, version, record)
             except TimeoutError:
                 result = self._note("model_timeout")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 result = self._note(model_error_status(exc))
+            record["status"] = str(result.get("status") or "")
             with self._lock:
-                self._track_model(result.get("status"))
+                self._recent.append(record)
+                self._track_model(record["status"])
             return result
         finally:
             self.plugin.logger.info(
-                "sticker reply selection: status={} duration_ms={} finish_reason={} output_chars={} prefill={} prefill_rejected={} reasoning_tokens={}",
+                "sticker reply selection: status={} duration_ms={} finish_reason={} output_chars={} prefill={} prefill_rejected={} reasoning_tokens={} mood={} picked={}",
                 self.status, self.last_model_result.get("duration_ms", 0),
                 self.last_model_result.get("finish_reason", ""), self.last_model_result.get("output_chars", 0),
                 self.last_model_result.get("prefill", ""), self.last_model_result.get("prefill_rejected", ""),
-                self.last_model_result.get("reasoning_tokens"),
+                self.last_model_result.get("reasoning_tokens"), record["mood"], record["picked"],
             )
             with self._lock:
                 self._tasks.pop(role, None)
 
-    async def _choose(self, role, text, history, context, settings, epoch, version):
+    async def _choose(self, role, text, history, context, settings, epoch, version, record):
         started = time.monotonic()
         library, sender = self.plugin._library, self.plugin._sender
         if not library.load().ok:
             return self._note("library_unavailable")
         zone = library.active_zone()
-        rows = selection_candidates(
+        rows = directory_rows(
             library.active_pool(), text, sender.recent_sent_ids(role, settings), library.group_descs(),
             allow_recent=settings.send.every_reply,
-        )[:16]
+        )
         if not rows:
             return self._note("empty_candidates")
         self.attempts += 1
@@ -434,11 +438,13 @@ class ReplyCompletedAttachment:
         preparation_ms = round((time.monotonic() - started) * 1000)
         sid, reason = await self._select(text, history, rows, settings)
         self.last_model_result["preparation_ms"] = preparation_ms
+        record["mood"] = self.last_model_result.get("mood", "")
         if not sid:
             if reason in {"text_only", "serious_task"}:
                 self._gaps[role] = 0
             return self._note(reason)
         selected = next(row for row in rows if row["id"] == sid)
+        record.update(id=sid, picked=row_label(selected), group=selected["group"])
 
         def valid():
             current = library.get(sid)

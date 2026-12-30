@@ -83,7 +83,7 @@ export function useLibraryModel(surface: Surface) {
   const [uploading, setUploading] = useState(false);
   // 导入页的结果卡：最近一次导入的四类计数 + 排进识图队列的张数。
   const [lastImport, setLastImport] = useState<null | {
-    imported: number; duplicates: number; skipped: number; failed: number; queued: number; at: number;
+    imported: number; duplicates: number; relabeled?: number; skipped: number; failed: number; queued: number; at: number;
   }>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [batchTags, setBatchTags] = useState("");
@@ -160,7 +160,11 @@ export function useLibraryModel(surface: Surface) {
     const deliveryNote = copies > 0
       ? t("panel.upload.delivery", { count: copies, defaultValue: "；{count} 张大动图存了发送副本" })
       : "";
-    return packZoneOnly(fin, fallbackName) + deliveryNote;
+    const relabeled = Number(fin?.relabeled) || 0;
+    const relabelNote = relabeled > 0
+      ? t("panel.upload.relabeled", { count: relabeled, defaultValue: "；{count} 张已有的图更新了标注" })
+      : "";
+    return packZoneOnly(fin, fallbackName) + deliveryNote + relabelNote;
   };
   const packZoneOnly = (fin: any, fallbackName: string) => {
     const zones: string[] = Array.isArray(fin?.zones) ? fin.zones.map((name: unknown) => String(name)) : [];
@@ -455,6 +459,7 @@ export function useLibraryModel(surface: Surface) {
         setLastImport({
           imported: Number(fin.imported ?? 0),
           duplicates: Number(fin.duplicates ?? 0),
+          relabeled: Number(fin.relabeled ?? 0),
           skipped: Number(fin.rejected ?? 0),
           failed: Number(fin.failed ?? 0),
           queued: Number(fin.label_queued ?? 0),

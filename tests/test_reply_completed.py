@@ -115,27 +115,6 @@ def test_reasoning_budget_diagnostics_never_expose_reasoning_or_accept_truncated
     run_async(scenario())
 
 
-def test_selection_deduplicates_category_explanations_without_losing_image_annotations(tmp_path, monkeypatch, run_async):
-    plugin, _, _, model, sticker = setup(tmp_path, monkeypatch)
-    rows = [
-        {"id": sticker.id, "group": "happy", "group_description": "shared category", "caption": "first", "tags": []},
-        {"id": "other", "group": "happy", "group_description": "shared category", "visible_text": "second"},
-    ]
-
-    async def scenario():
-        await plugin._reply_completed._select("reply", [{"role": "user_message", "text": "text only"}],
-                                             rows, plugin._settings)
-        content = model.await_args.kwargs["messages"][1]["content"]
-        data = json.loads(content)
-        assert content.count("shared category") == 1
-        assert data["groups"] == {"happy": "shared category"}
-        assert data["candidates"][0]["caption"] == "first"
-        assert data["candidates"][1]["visible_text"] == "second"
-        assert data["context"][0]["text"] == "text only"
-
-    run_async(scenario())
-
-
 def test_selection_probe_uses_bound_usage_without_sending_or_changing_reply_counters(tmp_path, monkeypatch, run_async):
     plugin, host, client, model, _ = setup(tmp_path, monkeypatch)
 
@@ -627,7 +606,7 @@ class _Rejected(Exception):
 def test_selection_prefills_answer_and_parses_continuation(tmp_path, monkeypatch, run_async):
     plugin, _, client, model, _ = setup(tmp_path, monkeypatch)
     # Reasoning models continue the prefix with only the rest of the object.
-    model.return_value.choices[0].message.content = "1}"
+    model.return_value.choices[0].message.content = '开心","choice":1}'
 
     async def scenario():
         await plugin._reply_completed.maintain()
@@ -657,30 +636,58 @@ def test_prefill_ignored_by_provider_still_parses_full_answer(tmp_path, monkeypa
 
 def test_prefix_continuation_zero_skips(tmp_path, monkeypatch, run_async):
     plugin, _, client, model, _ = setup(tmp_path, monkeypatch)
-    model.return_value.choices[0].message.content = "0}"
+    model.return_value.choices[0].message.content = '平静","choice":0}'
 
     async def scenario():
         await plugin._reply_completed.maintain()
         assert (await completed(plugin))["status"] == "no_match"
-        prompt = model.await_args.kwargs["messages"][0]["content"]
-        assert '{"choice":0}' in prompt and "拿不准也选 0" in prompt
         assert not client.calls
 
     run_async(scenario())
 
 
-def test_every_reply_numeric_prompt_does_not_skip_when_unsure():
-    from sticker_manager.core.attachment_selection import parse_reply_selection, reply_selection_prompt
+def test_selection_record_names_attitude_and_pick_but_never_the_conversation(tmp_path, monkeypatch, run_async):
+    plugin, _, client, model, sticker = setup(tmp_path, monkeypatch)
+    lines = []
+    monkeypatch.setattr(plugin.logger, "info", lambda text, *args: lines.append(text.format(*args)))
+    model.return_value.choices[0].message.content = '分享喜悦","choice":1}'
 
-    prompt = reply_selection_prompt(numeric=True, every_reply=True)
-    assert '{"choice":0}' in prompt and "拿不准" not in prompt and "每轮配图" in prompt
-    assert parse_reply_selection('{"choice":0}', [{"id": "a"}]) == ("", "no_match")
-    assert parse_reply_selection('{"choice":-1}', [{"id": "a"}]) == ("", "invalid_result")
+    async def scenario():
+        await plugin._reply_completed.maintain()
+        assert (await completed(plugin))["status"] == "registered"
+        client.state = {"accepted": True, "status": "submitted"}
+        await plugin.on_sticker_tail()
+        model.return_value.choices[0].message.content = '认真讲解","choice":0}'
+        assert (await completed(plugin, number=2))["status"] == "no_match"
+
+    run_async(scenario())
+    skipped, sent = plugin._reply_completed.snapshot()["recent"]
+    assert (sent["mood"], sent["id"], sent["picked"], sent["status"]) == (
+        "分享喜悦", sticker.id, "开心赞同", "registered",
+    )
+    assert (skipped["mood"], skipped["id"], skipped["picked"], skipped["status"]) == ("认真讲解", "", "", "no_match")
+    logged = [line for line in lines if "reply selection:" in line]
+    assert "mood=分享喜悦 picked=开心赞同" in logged[0]
+    exposed = json.dumps(plugin._reply_completed.snapshot(), ensure_ascii=False) + "".join(logged)
+    assert "今天好开心" not in exposed and "我也好开心呀" not in exposed
+
+
+def test_selection_records_are_bounded(tmp_path, monkeypatch, run_async):
+    plugin, _, _, model, _ = setup(tmp_path, monkeypatch)
+    model.return_value.choices[0].message.content = '平静","choice":0}'
+
+    async def scenario():
+        await plugin._reply_completed.maintain()
+        for number in range(reply_completed.RECENT_SELECTIONS + 5):
+            await completed(plugin, number=number)
+
+    run_async(scenario())
+    assert len(plugin._reply_completed.snapshot()["recent"]) == reply_completed.RECENT_SELECTIONS
 
 
 def test_prefill_continuation_keywords(tmp_path, monkeypatch, run_async):
     plugin, _, client, model, _ = setup(tmp_path, monkeypatch)
-    model.return_value.choices[0].message.content = '"no_match"}'
+    model.return_value.choices[0].message.content = '平静","choice":"no_match"}'
 
     async def scenario():
         await plugin._reply_completed.maintain()
@@ -693,7 +700,7 @@ def test_prefill_continuation_keywords(tmp_path, monkeypatch, run_async):
 def test_gateway_refusing_prefix_mark_falls_back_to_plain_prefill(tmp_path, monkeypatch, run_async):
     plugin, _, client, model, _ = setup(tmp_path, monkeypatch)
     answer = model.return_value
-    answer.choices[0].message.content = "1}"
+    answer.choices[0].message.content = '开心","choice":1}'
     # The host gateway validates message fields and refuses "prefix" locally.
     model.side_effect = [_Rejected("unsupported_parameter"), answer, answer]
 
@@ -705,10 +712,9 @@ def test_gateway_refusing_prefix_mark_falls_back_to_plain_prefill(tmp_path, monk
         assert model.await_args_list[1].kwargs["messages"][-1] == {
             "role": "assistant", "content": reply_completed.ANSWER_PREFIX,
         }
-        # Only the true prefix continuation uses the numeric skip answer.
+        # Every request shape asks for the same answer.
         first, second = (call.kwargs["messages"][0]["content"] for call in model.await_args_list)
-        assert '{"choice":0}' in first and "no_match" not in first
-        assert '{"choice":0}' not in second and '"no_match"' in second
+        assert first == second and '"mood"' in first
         result = plugin._reply_completed.snapshot()["model_result"]
         assert (result["prefill"], result["prefill_rejected"]) == ("used", "prefix")
         assert plugin._reply_completed._transient_failures == 0

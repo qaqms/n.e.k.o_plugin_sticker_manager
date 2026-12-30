@@ -6,9 +6,14 @@ from dataclasses import replace
 import pytest
 from conftest import official_pack
 from sticker_manager.core.attachment_selection import (
+    DIRECTORY_MAX_CHARS,
+    directory_rows,
     parse_reply_selection,
+    reply_selection_prompt,
     selection_candidates,
-    selection_payload,
+    selection_directory,
+    selection_message,
+    selection_mood,
 )
 from sticker_manager.core.catalog import Sticker
 from sticker_manager.core.pack import parse_manifest_groups
@@ -84,23 +89,87 @@ def test_candidate_diversity_is_not_limited_to_a_fixed_emotion_list():
     assert len({row["group"] for row in selection_candidates(pool, "无字词重合", set(), {})[:16]}) == 16
 
 
-def test_compact_payload_preserves_full_restrictions_and_does_not_repeat_current_reply():
-    caption = "完整用途说明，不是嘲笑对方。" * 20
-    rows = [{"id": "private-id", "caption": caption, "description": caption, "tags": [],
-             "visible_text": "图内原文", "group": "g", "group_description": "分类说明", "recent": True}]
+def _library(count, *, groups=4, tags=3):
+    return [
+        Sticker(
+            str(index), f"{index}.png", f"动作{index}", caption=f"自己做动作{index}，不用于难过时。",
+            tags=[f"标签{index}{letter}" for letter in "甲乙丙丁"[:tags]], group=f"分类{index % groups}",
+        )
+        for index in range(count)
+    ]
+
+
+def test_directory_lists_every_sendable_image_even_without_a_shared_word():
+    pool = _library(165)
+    pool[7] = replace(pool[7], disabled=True)
+    rows = directory_rows(pool, "完全没有重合字词", {"9"}, {"分类0": "说明"})
+    assert {row["id"] for row in rows} == {s.id for s in pool} - {"7", "9"}
+    # Categories stay together, so numbering follows the rendered text.
+    assert [row["group"] for row in rows] == sorted(row["group"] for row in rows)
+    text = selection_directory(rows)
+    assert text.count("【") == 4 and "【分类0】说明" in text
+    assert f"{len(rows)} {rows[-1]['description']}（" in text
+
+
+def test_directory_trims_detail_before_it_drops_images():
+    small = selection_directory(directory_rows(_library(20), "回复", set(), {}))
+    assert "不用于难过时" in small and "标签0甲" in small
+    medium = directory_rows(_library(250), "回复", set(), {})
+    text = selection_directory(medium)
+    assert len(medium) == 250 and len(text) <= DIRECTORY_MAX_CHARS
+    assert "标签0甲" in text and "不用于难过时" not in text
+    large = directory_rows(_library(690), "回复", set(), {})
+    assert len(large) == 690 and len(selection_directory(large)) <= DIRECTORY_MAX_CHARS
+
+
+def test_oversized_library_keeps_the_relevant_image_and_every_category():
+    pool = _library(3000, groups=30)
+    pool[2999] = replace(pool[2999], desc="掏小本本记录", tags=["记录", "记下来"], caption="把对方说的话记下来。")
+    rows = directory_rows(pool, "好，我都记下来了。", set(), {})
+    assert len(rows) < 3000 and "2999" in {row["id"] for row in rows}
+    assert len({row["group"] for row in rows}) == 30
+    assert len(selection_directory(rows)) <= DIRECTORY_MAX_CHARS
+
+
+def test_directory_marks_recent_images_only_when_reuse_is_allowed():
+    pool = _library(3)
+    assert "1" not in {row["id"] for row in directory_rows(pool, "回复", {"1"}, {})}
+    rows = directory_rows(pool, "回复", {"1"}, {}, allow_recent=True)
+    assert selection_directory(rows).count("近期发过") == 1
+
+
+def test_untagged_images_are_described_by_their_caption():
+    rows = directory_rows([Sticker("a", "a.png", "IMG 01", caption="自己开心地\n转圈")], "回复", set(), {})
+    text = selection_directory(rows)
+    assert "1 IMG 01（自己开心地 转圈）" in text and "【未分组】" in text
+
+
+def test_message_keeps_older_requests_and_does_not_repeat_the_reply():
     history = [
         {"role": "user_message", "text": "以前的要求也要保留，不要用嘲讽图。"},
         {"role": "assistant_message", "text": "我记下来了。"},
     ]
-    data = selection_payload("我记下来了。", history, rows)
-    assert data["context"] == history[:1]
-    assert data["candidates"][0]["caption"] == caption
-    assert data["candidates"][0]["visible_text"] == "图内原文"
-    assert data["candidates"][0]["recent"] is True
-    assert "id" not in data["candidates"][0] and "description" not in data["candidates"][0]
-    assert data["groups"] == {"g": "分类说明"}
-    assert json.dumps(data, ensure_ascii=False).count("我记下来了。") == 1
-    assert len(history) == 2 and rows[0]["id"] == "private-id"
+    message = selection_message("我记下来了。", history, directory_rows(_library(2), "", set(), {}))
+    assert "不要用嘲讽图" in message and message.count("我记下来了。") == 1
+    assert len(history) == 2
+
+
+def test_prompt_asks_for_attitude_first_and_allows_skipping_in_both_modes():
+    normal, every = (reply_selection_prompt(every_reply=value) for value in (False, True))
+    for prompt in (normal, every):
+        assert prompt.index('"mood"') < prompt.index('"choice":序号')
+        assert "choice 填 0 表示不配图" in prompt and "纯文字" in prompt
+    assert "没有贴切的图" in normal and "没有贴切的图" not in every and "每轮配图" in every
+
+
+def test_attitude_answer_resolves_choice_and_mood_is_bounded():
+    rows = [{"id": "a"}, {"id": "b"}]
+    assert parse_reply_selection('{"mood":"安慰对方","choice":2}', rows) == ("b", "selected")
+    assert parse_reply_selection('{"mood":"讲解","choice":0}', rows) == ("", "no_match")
+    assert parse_reply_selection('{"mood":"开心","choice":3}', rows) == ("", "invalid_result")
+    assert selection_mood('{"mood":"安慰\\n对方","choice":2}') == "安慰 对方"
+    assert len(selection_mood(json.dumps({"mood": "长" * 99, "choice": 1}))) == 16
+    assert selection_mood('{"mood":5}') == selection_mood("[]") == selection_mood(None) == ""
 
 
 @pytest.mark.parametrize("content", [
@@ -112,8 +181,8 @@ def test_compact_choices_cannot_select_outside_the_current_candidates(content):
     assert parse_reply_selection(content, [{"id": "a"}, {"id": "b"}]) == ("", "invalid_result")
 
 
-def test_zero_choice_is_the_numeric_skip_answer():
-    # 0 never selects a candidate; it is how the prefix prompt says "no image".
+def test_zero_choice_is_the_skip_answer():
+    # 0 never selects a candidate; it is how the prompt says "no image".
     assert parse_reply_selection('{"choice":0}', [{"id": "a"}, {"id": "b"}]) == ("", "no_match")
 
 

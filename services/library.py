@@ -43,6 +43,7 @@ from ..core.catalog import (
     normalize_group,
     normalize_zone_name,
 )
+from ..core.labeling import label_patch
 from ..core.pack import (
     PACK_DELIVERY_PREFIX,
     PACK_DIR_PREFIX,
@@ -1003,6 +1004,19 @@ class Library:
         self._log(f"bulk commit failed: rolled back {lost} stickers")
         return lost
 
+    def _apply_relabel(self, patches: dict[str, dict[str, Any]]) -> int:
+        """把重复图的新标注一次写盘；回更新的张数。写盘失败整批撤回，标注保持原样。"""
+        previous = {sid: self._stickers[sid] for sid in patches if sid in self._stickers}
+        if not previous:
+            return 0
+        for sticker_id, sticker in previous.items():
+            self._stickers[sticker_id] = replace(sticker, **patches[sticker_id])
+        if self.save().ok:
+            return len(previous)
+        self._stickers.update(previous)
+        self._log(f"relabel commit failed: rolled back {len(previous)} stickers")
+        return 0
+
     def _find_duplicate(self, digest: str) -> Sticker | None:
         """按内容指纹找同图。旧条目（v0.1.1 前入库、无指纹）现算并回填——
         回填是顺手的、幂等的；算不动（文件坏了）则跳过该条目，不阻断查重。
@@ -1497,6 +1511,9 @@ class Library:
         发送副本：条目带 `delivery_file` 的，图收下或认出是重复图时都把副本按原图指纹存进库——
         已经导入过的老用户再导一次同一个包，就能给已有的图补上副本。`report["delivery"]` = 新存的副本数。
         包作者在条目上声明的 `legacy_sha256`（这张图以前的版本）同样算重复，不再收一份。
+        更新标注：重复图仍在这个包自己的收藏区里时，短名/梗义/图中文字/标签/分类跟着包更新，主人改过的字段不动
+        （判定见 core/labeling）。搬到别的区、或包没声明收藏区的不更新——同一张图可能同时在几个包里，
+        不限定就会被后导入的包改掉。更新的张数在 `report["relabeled"]`（为 0 时不带这个键）。
 
         纪律：
         - **zip-slip**：条目名过 `safe_member_name`（core 层唯一的门），目录/上跳/隐藏一律拒；
@@ -1520,6 +1537,9 @@ class Library:
         declared_zones: list[str] = []
         created_zones: list[str] = []
         delivered = 0
+        relabel: dict[str, dict[str, Any]] = {}  # 图 id → 标注补丁；同一张图在包里出现多次时第一条算数
+        relabeled = 0
+        fresh: set[str] = set()  # 这一趟刚收下的图：标注本来就是包里的，不算更新
         with pack:
             try:
                 manifest_raw = json.loads(read_pack_manifest(pack).decode("utf-8"))
@@ -1608,6 +1628,14 @@ class Library:
                             declared_zones.append(zone_key)
                         summary["duplicates"] += 1
                         delivered += self._attach_delivery(pack, entry, existing.sha256 or digest)
+                        home = zone_ids.get(zone_key, "") if zone_key else ""
+                        if (
+                            entry is not None and home and self.zone_of_sticker(existing) == home
+                            and existing.id not in relabel and existing.id not in fresh
+                        ):
+                            relabel[existing.id] = label_patch(existing, entry)
+                            if relabel[existing.id].get("group"):
+                                imported_groups.setdefault((home, entry.group), zone_key)
                         continue
                     destination = zone_for(zone_key)
                     entry_group = entry.group if entry is not None else ""
@@ -1631,6 +1659,7 @@ class Library:
                     elif sticker is not None:
                         summary["imported"] += 1
                         pending.append(sticker.id)
+                        fresh.add(sticker.id)
                         delivered += self._attach_delivery(pack, entry, sticker.sha256 or digest)
                         if sticker.group:
                             imported_groups.setdefault((destination, sticker.group), zone_key)
@@ -1665,6 +1694,7 @@ class Library:
                         self.save()  # 条目回滚了，分类登记仍按原逻辑尽力落盘
                 elif changed:
                     self.save()
+                relabeled = self._apply_relabel({sid: patch for sid, patch in relabel.items() if patch})
                 # 新建的区最后一张图也没收下（坏图/写盘回滚）：撤掉，不留空区。
                 empty = [
                     zone_id for zone_id in created_zones
@@ -1680,12 +1710,15 @@ class Library:
             report["zones"] = list(declared_zones)
             report["created_zones"] = [self._zones[zone_id]["name"] for zone_id in created_zones]
             report["delivery"] = delivered
+            if relabeled:
+                report["relabeled"] = relabeled
         self._log(
             "pack ingested: {} imported={imported} duplicates={duplicates} rejected={rejected} failed={failed}".format(
                 path.name, **summary
             )
             + (f" zones={len(declared_zones)} created={len(created_zones)}" if declared_zones else "")
             + (f" delivery={delivered}" if delivered else "")
+            + (f" relabeled={relabeled}" if relabeled else "")
         )
         return summary
 
@@ -1904,8 +1937,9 @@ class Library:
             # 包自带收藏区：告诉面板图实际进了哪些区、哪些是新建的（面板据此提示，不再说“进了当前区”）。
             summary["zones"] = report["zones"]
             summary["created_zones"] = report["created_zones"]
-        if report.get("delivery"):
-            summary["delivery"] = report["delivery"]
+        for key in ("delivery", "relabeled"):
+            if report.get(key):
+                summary[key] = report[key]
         return summary, ""
 
     def _drop_upload(self, sid: str) -> None:

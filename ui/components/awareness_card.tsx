@@ -13,7 +13,7 @@ import {
   useRef,
   useState,
 } from "@neko/plugin-ui";
-import { callAction, extractCode, MODEL_FAILURES, SELECTION_FAILURES, selectionHealth } from "../shared";
+import { callAction, extractCode, formatTime, MODEL_FAILURES, SELECTION_FAILURES, selectionHealth } from "../shared";
 import type { Surface } from "../shared";
 
 
@@ -184,6 +184,17 @@ export function AwarenessCard(props: {
     ].filter(Boolean).join(" ")} />
   );
 
+  const selectionOutcome = (status: string) => {
+    if (["registered", "registration_uncertain", "submitted"].includes(status)) {
+      return t("panel.selection.recent.handed", { defaultValue: "已交给宿主" });
+    }
+    if (["no_match", "text_only", "serious_task"].includes(status)) {
+      return t("panel.selection.recent.skipped", { defaultValue: "没有贴切的图，跳过" });
+    }
+    return t(`panel.selection.status.${status}`, { defaultValue: status });
+  };
+  const recentSelections = (state.reply_completed?.recent || []).slice(0, 10);
+
   const diagnostics = (
     <div className="sticker-diagnostics">
       <h2 className="sticker-section-title">
@@ -198,6 +209,28 @@ export function AwarenessCard(props: {
         </Text>
         <Text>{t(`panel.selection.status.${attachmentStatus}`, { defaultValue: attachmentStatus })}</Text>
         {hookManaged ? testSelection : null}</>
+      ) : null}
+      {recentSelections.length ? (
+        <>
+          <h2 className="sticker-section-title">
+            {t("panel.selection.recent.title", { defaultValue: "最近选图" })}
+          </h2>
+          <p className="sticker-muted">
+            {t("panel.selection.recent.hint", {
+              defaultValue: "选图模型判断的态度和选中的图。不记录聊天内容，重启插件后清空。",
+            })}
+          </p>
+          <ul className="sticker-vision-results">
+            {recentSelections.map((item, index) => (
+              <li key={`${String(item.at)}-${String(index)}`}>
+                <strong>{item.mood || t("panel.selection.recent.no_mood", { defaultValue: "未给出态度" })}</strong>
+                {(item.picked ? ` → ${item.picked}${item.group ? `（${item.group}）` : ""}` : "") +
+                  ` · ${selectionOutcome(String(item.status || ""))}`}
+                <div className="sticker-muted">{formatTime(item.at)}</div>
+              </li>
+            ))}
+          </ul>
+        </>
       ) : null}
       {hookFallback ? <>{fallbackNotice}{testSelection}</> : null}
       <Button disabled={disabled} onClick={() => { run("test_vision", {}); }}>

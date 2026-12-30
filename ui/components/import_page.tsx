@@ -17,7 +17,7 @@ export function ImportPage(props: {
   uploading: boolean;
   zipInputRef: any;
   labelControl: LabelControl;
-  lastImport: null | { imported: number; duplicates: number; skipped: number; failed: number; queued: number };
+  lastImport: null | { imported: number; duplicates: number; relabeled?: number; skipped: number; failed: number; queued: number };
   onSwitchZone: (zoneId: string) => void;
   onImportFiles: (files: any, group: string) => void;
   onShowLibrary: () => void;
@@ -146,6 +146,14 @@ export function ImportPage(props: {
                   defaultValue: "导入了 {count} 张，跳过重复 {duplicates} 张",
                 })}
               </strong>
+              {result.relabeled ? (
+                <small>
+                  {t("panel.import.result_relabeled", {
+                    count: result.relabeled,
+                    defaultValue: "其中 {count} 张更新了标注，你改过的内容没动",
+                  })}
+                </small>
+              ) : null}
               {result.skipped || result.failed ? (
                 <small>
                   {t("panel.import.result_sub", {

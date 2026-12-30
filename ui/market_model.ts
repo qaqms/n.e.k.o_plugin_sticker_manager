@@ -93,7 +93,11 @@ export function useMarketModel(surface: Surface, active: boolean) {
               imported: s.imported ?? 0,
               duplicates: s.duplicates ?? 0,
               defaultValue: "「{name}」已导入：收进 {imported} 张，重复跳过 {duplicates} 张",
-            }));
+            }) + (Number(s.relabeled) > 0
+              ? t("panel.upload.relabeled", {
+                  count: Number(s.relabeled), defaultValue: "；{count} 张已有的图更新了标注",
+                })
+              : ""));
         surface.api.refresh().catch(() => undefined);
       } else if (next.state === "error") {
         setNote(t("panel.market.failed", {

@@ -111,12 +111,18 @@ export type RunState = {
   surface_tier?: string;
 };
 
+export type SelectionRecord = {
+  at?: number; role?: string; mood?: string; id?: string; picked?: string; group?: string; status?: string;
+};
+
 export type State = {
   enabled?: boolean;
   eager_attachment?: { status?: string; attempts?: number; sent?: number; reply_gap?: number };
   reply_completed?: {
     mode?: string; status?: string; received?: number; attempts?: number; registered?: number; sent?: number;
     fallback_reason?: string;
+    // 最近的选图记录（新的在前，重启清空）：只有态度和所选图片，没有聊天内容。
+    recent?: SelectionRecord[];
     model_result?: {
       candidate_count?: number; duration_ms?: number; finish_reason?: string;
       output_chars?: number; completion_tokens?: number | null;

@@ -2423,8 +2423,9 @@ class StickerManagerPlugin(NekoPluginBase):
         if report.get("zones"):
             summary["zones"] = report["zones"]
             summary["created_zones"] = report["created_zones"]
-        if report.get("delivery"):
-            summary["delivery"] = report["delivery"]
+        for key in ("delivery", "relabeled"):
+            if report.get(key):
+                summary[key] = report[key]
         summary["label_queued"] = self._queue_imported(since)
         activated = await asyncio.to_thread(self._adopt_pack_zone, report.get("zones") or [])
         if activated:

@@ -72,7 +72,7 @@ from .eagerness import (
     send_tool_description,
     tool_criteria,
 )
-from .labeling import LabelRefresh, index_by_digest, plan_label_refresh
+from .labeling import label_patch
 from .pack import (
     PACK_DELIVERY_PREFIX,
     PACK_DIR_PREFIX,
@@ -136,7 +136,6 @@ __all__ = [
     "INJECT_MODES",
     "INJECT_MODE_DEFAULT",
     "AwarenessSettings",
-    "LabelRefresh",
     "PackEntry",
     "SendSettings",
     "Sticker",
@@ -156,7 +155,7 @@ __all__ = [
     "injection_guidance",
     "injection_pointer",
     "effective_inject_interval_n",
-    "index_by_digest",
+    "label_patch",
     "new_sticker_id",
     "new_zone_id",
     "normalize_group",
@@ -172,7 +171,6 @@ __all__ = [
     "parse_manifest_zones",
     "parse_pack_version",
     "parse_tags_field",
-    "plan_label_refresh",
     "render_thumb",
     "resolve_send_target",
     "safe_member_name",
