@@ -5,7 +5,7 @@
 - GitHub：直接调 REST API，令牌取 GITHUB_TOKEN / GH_TOKEN，没有就用 `gh auth token`（gh 已登录即可）：
   发行版不存在就建草稿，一片一片传（大小一致的跳过、不一致的重传），传完才发布；
 - Gitee：用 Gitee OpenAPI v5，令牌从环境变量 GITEE_TOKEN 读（gitee.com → 设置 → 私人令牌，勾 projects）。
-  发行版不存在就建（同时建 tag），已有同名附件就跳过。
+  发行版不存在就建（同时建 tag），几片同时直连上传（不走代理）；已有同名且大小一致的附件跳过，断了重跑会接着传。
 
 目录 index.json 不在这里传：它在 <out>/repo/ 里，提交推送到两个仓库的 main 分支即可。
 
@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -28,6 +29,8 @@ import httpx
 REPO = "qaqms/neko-sticker-packs"
 GITEE_REPO = "mei-sui/neko-sticker-packs"
 GITEE_API = "https://gitee.com/api/v5"
+GITEE_ATTEMPTS = 3
+GITEE_RETRY_SEC = 5.0
 
 
 def _release_files(out: Path, tag: str) -> list[Path]:
@@ -100,36 +103,92 @@ def upload_github(tag: str, files: list[Path], title: str, *, repo: str, apply: 
             print("  published")
 
 
-def upload_gitee(tag: str, files: list[Path], title: str, *, repo: str, apply: bool, body: str = "") -> None:
+def upload_gitee(tag: str, files: list[Path], title: str, *, repo: str, apply: bool, parallel: int = 1,
+                 body: str = "") -> None:
+    """几片同时直连上传：一片一片用 httpx 传实测只有约 0.36MB/s，四片 curl 并行约 6MB/s（2026-12-30）。
+    已有同名且大小一致的附件跳过；全部传完再列一遍附件，数量和大小都对才算成功。"""
     token = os.environ.get("GITEE_TOKEN", "")
     print(f"gitee: release {tag} on {repo} ({len(files)} files)")
     if not apply:
         return
     if not token:
         raise SystemExit("set GITEE_TOKEN first")
-    with httpx.Client(timeout=httpx.Timeout(60.0, write=600.0)) as client:
-        found = client.get(f"{GITEE_API}/repos/{repo}/releases/tags/{tag}", params={"access_token": token})
+    api = f"{GITEE_API}/repos/{repo}/releases"
+    # Gitee 在国内，不走代理（trust_env=False / --noproxy）
+    with httpx.Client(headers={"Authorization": f"token {token}"}, timeout=60.0, trust_env=False) as client:
+        found = client.get(f"{api}/tags/{tag}")
         release = found.json() if found.status_code == 200 and found.content.strip() not in (b"", b"null") else None
         if not release:
-            created = client.post(f"{GITEE_API}/repos/{repo}/releases", data={
-                "access_token": token, "tag_name": tag, "name": title, "body": body or title, "target_commitish": "main",
+            created = client.post(api, data={
+                "tag_name": tag, "name": title, "body": body or title, "target_commitish": "main",
             })
             created.raise_for_status()
             release = created.json()
-        listed = client.get(f"{GITEE_API}/repos/{repo}/releases/{release['id']}/attach_files",
-                            params={"access_token": token, "per_page": 100})
-        have = {row.get("name") for row in listed.json()} if listed.status_code == 200 else set()
+        attach = f"{api}/{release['id']}/attach_files"
+
+        def sizes() -> dict[str, int]:
+            listed = client.get(attach, params={"per_page": 100})
+            listed.raise_for_status()
+            return {row.get("name"): row.get("size") for row in listed.json()}
+
+        have = sizes()
+        wrong = [p.name for p in files if p.name in have and have[p.name] != p.stat().st_size]
+        if wrong:  # 不自动删线上的附件，让人先看一眼
+            raise SystemExit(f"gitee already has a different file, delete it on the release page first: {', '.join(wrong)}")
+        todo = []
         for path in files:
             if path.name in have:
                 print("  skip", path.name)
-                continue
-            with path.open("rb") as handle:
-                response = client.post(
-                    f"{GITEE_API}/repos/{repo}/releases/{release['id']}/attach_files",
-                    data={"access_token": token}, files={"file": (path.name, handle)},
+            else:
+                todo.append(path)
+        rejected = threading.Event()
+
+        def send(path: Path) -> str:
+            """传成返回空串，没传成返回原因。"""
+            size, reason = path.stat().st_size, "not started"
+            for attempt in range(GITEE_ATTEMPTS):
+                if rejected.is_set():
+                    return reason
+                if attempt:
+                    time.sleep(GITEE_RETRY_SEC)
+                    try:
+                        if sizes().get(path.name) == size:  # 其实传上去了，只是没等到回应；再传会多出一份
+                            print(f"  sent {path.name} (confirmed after a lost reply)", flush=True)
+                            return ""
+                    except httpx.HTTPError as error:  # 查不到就先不传，免得重复
+                        reason = type(error).__name__
+                        continue
+                started = time.monotonic()
+                # 令牌走 stdin，不出现在进程命令行里；用相对文件名，免得路径里的字符被 -F 当成语法
+                result = subprocess.run(
+                    ["curl", "-sS", "--noproxy", "*", "-m", "3600", "-K", "-", "-w", "\n%{http_code}",
+                     "-F", f"file=@{path.name}", attach],
+                    input=f'form-string = "access_token={token}"\n', cwd=path.parent,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
                 )
-            response.raise_for_status()
-            print("  sent", path.name)
+                reply, _, code = result.stdout.rpartition("\n")
+                if code == "201":
+                    seconds = time.monotonic() - started
+                    print(f"  sent {path.name} {size / 1024 / 1024:.1f}MB in {seconds:.0f}s "
+                          f"({size / 1024 / 1024 / max(seconds, 0.1):.2f}MB/s)", flush=True)
+                    return ""
+                reason = f"HTTP {code or 'error'} {(reply or result.stderr).strip()[:200]}".replace(token, "***")
+                if code.startswith("4") and code not in ("408", "429"):  # 令牌、容量之类的问题，重试也没用
+                    rejected.set()
+                    return reason
+                print(f"  retry {path.name}: {reason}", flush=True)
+            return reason
+
+        with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
+            failed = {path.name: reason for path, reason in zip(todo, pool.map(send, todo)) if reason}
+        if failed:
+            raise SystemExit("gitee upload failed (run again to continue): "
+                             + "; ".join(f"{name} {reason}" for name, reason in failed.items()))
+        have = sizes()
+        missing = [p.name for p in files if have.get(p.name) != p.stat().st_size]
+        if missing:
+            raise SystemExit(f"gitee release {tag} is incomplete: {', '.join(missing)}")
+        print(f"  complete ({len(files)} files)")
 
 
 def _gitee_repo(sources: list[str]) -> str:
@@ -147,7 +206,7 @@ def main() -> None:
     parser.add_argument("--gitee", action="store_true")
     parser.add_argument("--repo", default=REPO)
     parser.add_argument("--gitee-repo", default="", help="缺省按目录里这个包登记的 Gitee 地址")
-    parser.add_argument("--parallel", type=int, default=3, help="GitHub 同时传几片（代理按连接限速时调大）")
+    parser.add_argument("--parallel", type=int, default=4, help="每个发行版同时传几片（按连接限速时调大）")
     parser.add_argument("--yes", action="store_true", help="真的上传（不加只打印）")
     args = parser.parse_args()
     index = json.loads((args.out / "repo" / "index.json").read_text(encoding="utf-8"))
@@ -169,7 +228,7 @@ def main() -> None:
             upload_github(tag, files, title, repo=args.repo, apply=args.yes, parallel=args.parallel, body=body)
         if args.gitee or both:
             upload_gitee(tag, files, title, repo=args.gitee_repo or gitee_repos.get(tag) or GITEE_REPO,
-                         apply=args.yes, body=body)
+                         apply=args.yes, parallel=args.parallel, body=body)
     if not args.yes:
         print("dry run — add --yes to upload")
 
